@@ -1,0 +1,45 @@
+{
+  "_comment": "Copy to dctm-mcp.config.json and edit. Never commit credentials — they come from env vars.",
+
+  "max_rows": 1000,
+  "schema_cache_ttl_seconds": 900,
+
+  "backends": {
+    "rest": true,
+    "dfc": false,
+    "rdbms": false
+  },
+
+  "_backends_note": [
+    "rest  — Documentum REST Services. Enables dctm_type_schema and dql_measure.",
+    "dfc   — DFC bridge process. Required for dql_generated_sql (EXECUTE get_last_sql).",
+    "rdbms — read-only JDBC/ODBC. Required for dql_explain_plan, dctm_statistics, dctm_slow_queries.",
+    "Capabilities you do not enable are reported false by dctm_repo_profile, and the agent will",
+    "tag the affected claims [HEURISTIC] rather than guessing. That is the intended behaviour."
+  ],
+
+  "repositories": {
+    "DEV_DOCBASE": {
+      "production": false,
+      "description": "Development repository — full grounding permitted",
+      "rdbms": "oracle"
+    },
+    "TEST_DOCBASE": {
+      "production": false,
+      "description": "Test repository with production-representative schema — preferred for measurement",
+      "rdbms": "oracle"
+    },
+    "PROD_DOCBASE": {
+      "production": true,
+      "description": "PRODUCTION — dql_measure, dql_generated_sql and dql_result_checksum are hard-disabled",
+      "rdbms": "oracle"
+    }
+  },
+
+  "_production_note": [
+    "The production interlock is enforced in server.py, not by prompt. Setting DCTM_ALLOW_PRODUCTION=true",
+    "overrides it and should require a documented, time-boxed approval — the default is false and",
+    "should stay false. Production grounding is intended to be metadata and plan-cache reads only",
+    "(dctm_slow_queries, dctm_statistics, dctm_indexes), which do not execute application queries."
+  ]
+}

@@ -1,0 +1,48 @@
+# Prepares the environment for the GitHub Copilot cloud agent so that `dql-optimizer` and friends
+# can run the linter and reach the MCP grounding server when assigned to an issue.
+#
+# The job MUST be named `copilot-setup-steps` for the cloud agent to pick it up.
+
+name: Copilot setup steps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install linter dependencies
+        run: pip install pyyaml pytest
+
+      - name: Install the MCP grounding server
+        run: pip install -e ./mcp/dctm-dql-mcp
+
+      - name: Verify the linter runs
+        run: python tools/dql_lint.py --format text samples/before/ || true
+
+      # Connectivity to Documentum is optional. If the secrets are absent the agent degrades to
+      # static analysis and tags its claims [HEURISTIC] — this is the designed behaviour, not a failure.
+      - name: Report grounding availability
+        env:
+          DCTM_REST_URL: ${{ secrets.DCTM_REST_URL }}
+        run: |
+          if [ -n "$DCTM_REST_URL" ]; then
+            echo "Documentum grounding configured — agents may use [MEASURED] claims."
+          else
+            echo "No Documentum grounding configured — agents must tag all claims [HEURISTIC]."
+          fi

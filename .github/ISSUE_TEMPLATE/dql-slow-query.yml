@@ -1,0 +1,101 @@
+name: Slow DQL query
+description: Report a slow Documentum query for optimization. Assign to the dql-optimizer agent.
+title: "[DQL] "
+labels: ["dql", "performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fill this in and assign the issue to **Copilot** with the `dql-optimizer` agent. The agent
+        will lint, analyse, rewrite, prove equivalence and open a PR with the full optimization record.
+
+        The more of the **Intent** and **Observed behaviour** fields you complete, the better the
+        result — a rewrite cannot be checked for semantic equivalence against an unknown intent.
+
+  - type: textarea
+    id: dql
+    attributes:
+      label: The DQL statement
+      description: Paste it as-is, including any ENABLE hints.
+      render: sql
+    validations:
+      required: true
+
+  - type: textarea
+    id: intent
+    attributes:
+      label: Intent
+      description: What is this query for? Which screen, job or report? What does the caller do with the result?
+      placeholder: "Populates the 'My active contracts' list on the D2 landing page; the UI shows 50 rows per page."
+    validations:
+      required: true
+
+  - type: input
+    id: observed
+    attributes:
+      label: Observed timing
+      placeholder: "8.4 s p95"
+    validations:
+      required: true
+
+  - type: input
+    id: frequency
+    attributes:
+      label: Execution frequency
+      description: Total cost is duration × frequency; this drives prioritization.
+      placeholder: "~1 200/day, peaks 09:00–10:00"
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Acceptable latency
+      placeholder: "< 2 s p95"
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Where was this observed?
+      options: [Production, UAT, Test, Development]
+    validations:
+      required: true
+
+  - type: dropdown
+    id: identity
+    attributes:
+      label: Session identity when observed
+      description: Superuser sessions bypass the security views and are not representative.
+      options: [Regular user, Superuser, Unknown]
+    validations:
+      required: true
+
+  - type: input
+    id: rowcount
+    attributes:
+      label: Rows returned
+      placeholder: "~40 typical, 12 000 worst case"
+
+  - type: textarea
+    id: callsite
+    attributes:
+      label: Call site(s)
+      description: File and line, D2 configuration artefact, or job name.
+      placeholder: "src/main/java/com/example/ContractService.java:112"
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints on the fix
+      description: Anything that must not change — result-set semantics, ordering, contract with a downstream consumer.
+      placeholder: "Ordering by r_modify_date DESC is relied on by the export. Result set must include soft-deleted items."
+
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I understand the agent will propose a rewrite that a human must review and approve before merge.
+          required: true
+        - label: I have confirmed no measurement will be run against production.
+          required: true

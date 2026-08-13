@@ -1,0 +1,43 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schema/mcp.json",
+  "inputs": [
+    {
+      "id": "dctm-rest-url",
+      "type": "promptString",
+      "description": "Documentum REST Services base URL for the NON-PRODUCTION repository (e.g. https://dctm-test.example.com/dctm-rest)"
+    },
+    {
+      "id": "dctm-docbase",
+      "type": "promptString",
+      "description": "Docbase / repository name (non-production only)"
+    },
+    {
+      "id": "dctm-user",
+      "type": "promptString",
+      "description": "Read-only Documentum account used by the optimizer"
+    },
+    {
+      "id": "dctm-password",
+      "type": "promptString",
+      "description": "Password for the read-only account",
+      "password": true
+    }
+  ],
+  "servers": {
+    "dctm-dql": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "${workspaceFolder}/mcp/dctm-dql-mcp", "dctm-dql-mcp"],
+      "env": {
+        "DCTM_REST_URL": "${input:dctm-rest-url}",
+        "DCTM_DOCBASE": "${input:dctm-docbase}",
+        "DCTM_USER": "${input:dctm-user}",
+        "DCTM_PASSWORD": "${input:dctm-password}",
+        "DCTM_CONFIG": "${workspaceFolder}/mcp/dctm-dql-mcp/dctm-mcp.config.json",
+        "DCTM_READ_ONLY": "true",
+        "DCTM_STATEMENT_TIMEOUT_SECONDS": "30",
+        "DCTM_ALLOW_PRODUCTION": "false"
+      }
+    }
+  }
+}

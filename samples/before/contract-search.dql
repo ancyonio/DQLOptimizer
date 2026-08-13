@@ -1,0 +1,42 @@
+-- Calibration sample 01 — "Active contracts list" (D2 search results page)
+-- Observed: 8.4 s p95, ~1 200 executions/day, 420K objects in my_contract
+-- Expected rules: DQL-001, DQL-002, DQL-004, DQL-006, DQL-007
+
+SELECT *
+  FROM my_contract
+ WHERE ANY r_version_label = 'CURRENT'
+   AND object_name LIKE '%2026%'
+   AND FOLDER('/Legal/Contracts', DESCEND)
+ ORDER BY r_modify_date DESC
+
+-- Calibration sample 02 — "Repository-wide owner lookup" (admin screen)
+-- Observed: 22 s p95, ~40 executions/day
+-- Expected rules: DQL-001, DQL-003, DQL-005, DQL-006
+
+SELECT *
+  FROM dm_sysobject
+ WHERE UPPER(owner_name) = 'JSMITH'
+
+-- Calibration sample 03 — "Unfiltered invoice export" (nightly job)
+-- Observed: 6 min, 1 execution/day, 8.1M objects in my_invoice
+-- Expected rules: DQL-001, DQL-029
+
+SELECT * FROM my_invoice
+
+-- Calibration sample 04 — "Multi-keyword contract filter"
+-- Observed: 14 s p95
+-- Expected rules: DQL-008, DQL-011, DQL-006
+
+SELECT DISTINCT r_object_id, object_name
+  FROM my_contract
+ WHERE ANY keywords = 'urgent'
+   AND ANY counterparties = 'ACME Corp'
+
+-- Calibration sample 05 — "Date-bucketed report"
+-- Observed: 31 s
+-- Expected rules: DQL-003, DQL-017, DQL-006
+
+SELECT r_object_id, object_name
+  FROM my_invoice
+ WHERE DATETOSTRING(r_creation_date) = '01/01/2026'
+   AND invoice_date > '2026-01-01'

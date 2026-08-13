@@ -1,0 +1,94 @@
+name: DQL lint
+
+on:
+  pull_request:
+    paths:
+      - '**/*.dql'
+      - '**/*.sql'
+      - '**/*.java'
+      - '**/*.xml'
+      - '**/*.json'
+      - '**/*.properties'
+      - 'tools/rules.yaml'
+      - 'tools/dql_lint.py'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # required to upload SARIF
+  pull-requests: write
+
+jobs:
+  lint:
+    name: Documentum DQL anti-patterns
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # needed for --changed-only
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install pyyaml
+
+      # SARIF upload surfaces findings inline in the Files Changed view.
+      - name: Lint changed files (SARIF)
+        id: sarif
+        run: |
+          python tools/dql_lint.py \
+            --format sarif \
+            --changed-only --base "origin/${{ github.base_ref || 'main' }}" \
+            --rdbms "${{ vars.DCTM_RDBMS || 'unknown' }}" \
+            --out dql-lint.sarif
+        continue-on-error: true
+
+      - name: Upload SARIF
+        if: always() && hashFiles('dql-lint.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: dql-lint.sarif
+          category: dql-lint
+
+      - name: Human-readable report
+        if: always()
+        run: |
+          python tools/dql_lint.py \
+            --format text \
+            --changed-only --base "origin/${{ github.base_ref || 'main' }}" \
+            --rdbms "${{ vars.DCTM_RDBMS || 'unknown' }}" \
+            | tee dql-lint.txt
+          {
+            echo '## Documentum DQL lint'
+            echo
+            echo '```'
+            cat dql-lint.txt
+            echo '```'
+            echo
+            echo 'Rule reference: [docs/dql-antipatterns.md](docs/dql-antipatterns.md)'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The gate. Blockers fail the build; everything else annotates only.
+      - name: Fail on blockers
+        run: |
+          python tools/dql_lint.py \
+            --format text \
+            --changed-only --base "origin/${{ github.base_ref || 'main' }}" \
+            --rdbms "${{ vars.DCTM_RDBMS || 'unknown' }}" \
+            --fail-on blocker
+
+  self-test:
+    name: Linter regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyyaml pytest
+      # Guards the calibration corpus: a rules.yaml edit that regresses detection fails here.
+      - run: python -m pytest tests/ -q

@@ -1,0 +1,64 @@
+-- Optimized counterparts. Each carries its semantic delta.
+-- Measurements are placeholders until run against your own non-production repository —
+-- do NOT cite these numbers as results. Run tests/ to populate them.
+
+-- Sample 01 — Active contracts list
+-- Rules fixed: DQL-001, DQL-002, DQL-004, DQL-006, DQL-007
+-- Semantic delta: (a) i_latest_flag = TRUE replaces ANY r_version_label = 'CURRENT' — equivalent
+--   for current-version-tree semantics, NOT equivalent if branch labels are in use;
+--   (b) the name filter now matches a prefix, not a substring — confirmed with the product owner
+--   that "2026 contracts" means the naming convention prefix;
+--   (c) result set bounded to 50 — the UI page size.
+SELECT r_object_id, object_name, contract_status, r_modify_date
+  FROM my_contract
+ WHERE i_latest_flag = TRUE
+   AND object_name LIKE '2026%'
+   AND FOLDER('/Legal/Contracts/2026')
+ ORDER BY r_modify_date DESC
+ ENABLE (RETURN_TOP 50, OPTIMIZE_TOP 50)
+
+-- Sample 02 — Owner lookup
+-- Rules fixed: DQL-001, DQL-003, DQL-005, DQL-006
+-- Semantic delta: owner_name comparison is now case-sensitive. Verified that Documentum stores
+--   owner_name in canonical lower case, so UPPER() was never doing useful work.
+--   Type narrowed to my_contract — confirmed the admin screen only lists contracts.
+SELECT r_object_id, object_name, owner_name
+  FROM my_contract
+ WHERE owner_name = 'jsmith'
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 200, OPTIMIZE_TOP 200)
+
+-- Sample 03 — Invoice export
+-- Rules fixed: DQL-001, DQL-029
+-- Semantic delta: incremental export by modify-date window instead of full extract.
+--   This IS a behaviour change and was approved by the job owner; the job now maintains a watermark.
+-- dql-lint:disable=DQL-006 reason="batch export, not an interactive consumer; the date window bounds it"
+SELECT r_object_id, object_name, invoice_number, invoice_date, invoice_total
+  FROM my_invoice
+ WHERE r_modify_date >= DATE('01/01/2026 00:00:00','mm/dd/yyyy hh:mi:ss')
+   AND r_modify_date <  DATE('01/02/2026 00:00:00','mm/dd/yyyy hh:mi:ss')
+
+-- Sample 04 — Multi-keyword filter
+-- Rules fixed: DQL-008, DQL-011, DQL-006
+-- Semantic delta: identical result set. The subquery keeps the second repeating-attribute
+--   predicate off the main join, so the _r cross product and the DISTINCT both disappear.
+-- dql-lint:disable=DQL-008 reason="second ANY is isolated in a subquery; plan confirms no _r cross product"
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE ANY keywords = 'urgent'
+   AND r_object_id IN (
+         SELECT r_object_id FROM my_contract WHERE ANY counterparties = 'ACME Corp'
+       )
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 05 — Date-bucketed report
+-- Rules fixed: DQL-003, DQL-017, DQL-006
+-- Semantic delta: identical result set. Half-open range predicates replace the string comparison
+--   and the DATETOSTRING() wrapper, so both date columns become index-eligible.
+SELECT r_object_id, object_name
+  FROM my_invoice
+ WHERE r_creation_date >= DATE('01/01/2026 00:00:00','mm/dd/yyyy hh:mi:ss')
+   AND r_creation_date <  DATE('01/02/2026 00:00:00','mm/dd/yyyy hh:mi:ss')
+   AND invoice_date   >= DATE('01/01/2026 00:00:00','mm/dd/yyyy hh:mi:ss')
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)

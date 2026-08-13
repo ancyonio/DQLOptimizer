@@ -1,0 +1,391 @@
+# DQL Copilot Optimizer — machine-readable rule catalogue
+# Single source of truth. docs/dql-antipatterns.md is generated from / kept in sync with this file.
+#
+# Rule schema
+#   id            DQL-nnn
+#   title         short imperative statement
+#   severity      blocker | major | minor | info
+#   scope         dql | java | config     (what kind of extracted text it applies to)
+#   applies_to    all | oracle | sqlserver   (RDBMS gating)
+#   detect:
+#     any_of:     list of regexes — at least one must match
+#     all_of:     list of regexes — all must match
+#     none_of:    list of regexes — none may match
+#   rationale     why it is a problem, in terms of the generated SQL
+#   remediation   what to do instead
+#   doc_anchor    anchor in docs/dql-antipatterns.md
+#
+# All regexes are applied case-insensitively to whitespace-normalized text.
+
+version: "1.0.0"
+
+rules:
+
+  # ── Statement-level rules ────────────────────────────────────────────────────
+
+  - id: DQL-001
+    title: "Do not use SELECT * — project only the attributes consumed"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bselect\s+(all\s+|distinct\s+)?\*'
+    rationale: >
+      SELECT * projects every attribute at every level of the type hierarchy, widening the join set
+      and the transferred row. Each additional projected attribute may pull in another _s table.
+    remediation: "List exactly the attributes the caller consumes."
+    doc_anchor: dql-001
+
+  - id: DQL-002
+    title: "Do not use a leading wildcard in LIKE"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - "\\blike\\s+'%"
+        - '\bcontains\s*\(\s*.\s*%'
+    rationale: >
+      A leading wildcard makes the predicate non-sargable: no B-tree index can serve it, so the
+      RDBMS scans. This is one of the most common causes of full scans on dm_sysobject_s.
+    remediation: "Use a prefix match, or route the predicate to xPlore with SEARCH DOCUMENT CONTAINS."
+    doc_anchor: dql-002
+
+  - id: DQL-003
+    title: "Do not apply functions to filtered columns"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bwhere\b[^;]*\b(upper|lower|substr|ltrim|rtrim|datetostring|datetostring_local|concat)\s*\([a-z_][a-z0-9_]*\s*\)\s*(=|<>|!=|like|in)'
+        - '\band\b[^;]*\b(upper|lower|substr|datetostring)\s*\([a-z_][a-z0-9_]*\s*\)\s*(=|<>|!=|like|in)'
+    rationale: >
+      A function wrapped around a column defeats any index on that column and forces a scan with
+      per-row evaluation.
+    remediation: >
+      Make the predicate sargable. If case-insensitive matching is a real requirement, that is a DBA
+      action (function-based index on Oracle, persisted computed column plus index on SQL Server) —
+      and on SQL Server, check the collation first, since a case-insensitive collation makes UPPER()
+      unnecessary.
+    doc_anchor: dql-003
+
+  - id: DQL-004
+    title: "Use i_latest_flag instead of ANY r_version_label = 'CURRENT'"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - "\\bany\\s+r_version_label\\s*(=|in)\\s*\\(?\\s*'current'"
+    rationale: >
+      r_version_label is a repeating attribute, so the predicate joins dm_sysobject_r and usually
+      forces a DISTINCT. i_latest_flag is single-valued and indexed on dm_sysobject_s.
+    remediation: >
+      Use i_latest_flag = TRUE. Semantic delta — i_latest_flag marks the latest version on the
+      current version tree; if the application depends on a different symbolic label or on branch
+      semantics, the two are not interchangeable. Confirm intent before rewriting.
+    doc_anchor: dql-004
+
+  - id: DQL-005
+    title: "Constrain the query to the narrowest type that satisfies intent"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bfrom\s+dm_sysobject\b'
+      none_of:
+        - '\br_object_id\s*=\s*'
+        - '\bwith\s*\(\s*type\s*='
+    rationale: >
+      Querying dm_sysobject spans every object in the repository. Under the security views this is
+      one of the most expensive statements available.
+    remediation: "Query the most specific type that satisfies the intent."
+    doc_anchor: dql-005
+
+  - id: DQL-006
+    title: "Bound result sets for interactive consumers"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bselect\b'
+        - '\bfrom\b'
+      none_of:
+        - '\breturn_top\b'
+        - '\bcount\s*\('
+        - '\br_object_id\s*=\s*'
+    rationale: >
+      An unbounded query transfers and materializes every matching row. For paginated or preview
+      consumers this is pure waste, and it is the single highest-yield, lowest-risk fix available.
+    remediation: "Add ENABLE (RETURN_TOP n, OPTIMIZE_TOP n) sized to what the consumer displays."
+    doc_anchor: dql-006
+
+  - id: DQL-007
+    title: "FOLDER(..., DESCEND) expands the whole subtree"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bfolder\s*\([^)]*,\s*descend\s*\)'
+        - '\bcabinet\s*\([^)]*,\s*descend\s*\)'
+    rationale: >
+      DESCEND expands to the set of folder ids in the subtree and joins them against
+      dm_sysobject_r.i_folder_id. Cost grows with subtree breadth and depth.
+    remediation: >
+      Use a bounded folder set, or replace path semantics with an indexed metadata predicate where
+      intent allows.
+    doc_anchor: dql-007
+
+  - id: DQL-008
+    title: "Multiple ANY predicates multiply repeating-attribute rows"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bany\s+[a-z_][a-z0-9_]*\b[^;]*\bany\s+[a-z_][a-z0-9_]*\b'
+    rationale: >
+      Each ANY predicate joins an _r table. Two produce a cross product of repeating rows before
+      filtering, then a DISTINCT to collapse it.
+    remediation: >
+      Restructure into a single predicate or an IN subquery on r_object_id. Use ENABLE(ROW_BASED)
+      only with an explicit semantic-delta note — it changes the shape of the result set.
+    doc_anchor: dql-008
+
+  - id: DQL-009
+    title: "Hints require a justification comment and an expiry review date"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\benable\s*\(\s*(force_order|sql_def_result_set|uncommitted_read|ftdql)\b'
+      none_of:
+        - '--\s*hint:'
+    rationale: >
+      Hints freeze a plan against a schema and data distribution that will change. An unjustified
+      hint becomes an unexplained performance cliff two years later.
+    remediation: >
+      Add a comment above the statement -- hint: <rationale>; review by <YYYY-MM-DD>.
+    doc_anchor: dql-009
+
+  - id: DQL-011
+    title: "DISTINCT is a symptom of a repeating-attribute join, not a fix"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bselect\s+distinct\b'
+        - '\bany\s+[a-z_][a-z0-9_]*'
+    rationale: >
+      DISTINCT added to suppress duplicates from an _r join forces a sort or hash aggregate over the
+      whole intermediate result set.
+    remediation: "Remove the cause — restructure the repeating-attribute predicate."
+    doc_anchor: dql-011
+
+  - id: DQL-013
+    title: "Prefer NOT EXISTS over NOT IN with a large subquery"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bnot\s+in\s*\(\s*select\b'
+    rationale: >
+      NOT IN with a subquery frequently produces a per-row filter and has NULL-handling semantics
+      that surprise authors.
+    remediation: "Reformulate as NOT EXISTS with a correlated r_object_id predicate, then confirm the plan."
+    doc_anchor: dql-013
+
+  - id: DQL-014
+    title: "count(*) on a broad type is expensive under security filtering"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bcount\s*\(\s*\*\s*\)'
+        - '\bfrom\s+(dm_sysobject|dm_document)\b'
+      none_of:
+        - '\bwhere\b'
+    rationale: >
+      An unconstrained count over dm_sysobject or dm_document evaluates ACLs for every row in the
+      repository.
+    remediation: "Constrain by type and predicate, maintain a counter, or accept an approximate count."
+    doc_anchor: dql-014
+
+  - id: DQL-017
+    title: "Compare dates with DATE() literals, not strings"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - "\\b(r_creation_date|r_modify_date|a_last_review_date|[a-z_]*_date)\\s*(=|<|>|<=|>=)\\s*'"
+    rationale: >
+      Comparing a date attribute to a string literal forces an implicit conversion, which defeats the
+      index and can produce locale-dependent behaviour.
+    remediation: "Use DATE('mm/dd/yyyy hh:mi:ss') literals and half-open range predicates."
+    doc_anchor: dql-017
+
+  - id: DQL-019
+    title: "Comma-joined types without a join predicate produce a cartesian product"
+    severity: blocker
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bfrom\s+[a-z_][a-z0-9_]*(\s+[a-z_][a-z0-9_]*)?\s*,\s*[a-z_][a-z0-9_]*'
+      none_of:
+        # a join-shaped predicate: alias.column = alias.column
+        - '\b[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\s*=\s*[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*'
+    rationale: "Two types in FROM with no join predicate is a cartesian product."
+    remediation: "Add the join predicate, or restructure as a subquery."
+    doc_anchor: dql-019
+
+  - id: DQL-028
+    title: "ENABLE(UNCOMMITTED_READ) permits dirty and missed reads"
+    severity: major
+    scope: dql
+    applies_to: sqlserver
+    detect:
+      any_of:
+        - '\benable\s*\([^)]*uncommitted_read'
+    rationale: >
+      On SQL Server this is dirty-read behaviour. It relieves blocking symptoms while permitting
+      uncommitted and skipped rows. It is the most misused hint in Documentum estates.
+    remediation: >
+      Remove it unless this context is on the approved list in repo-facts.instructions.md. Never use
+      it for financial, regulatory or workflow-decision queries. If lock contention is the real
+      problem, fix the contention.
+    doc_anchor: dql-028
+
+  - id: DQL-029
+    title: "SELECT with no WHERE clause"
+    severity: blocker
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bselect\b'
+        - '\bfrom\s+[a-z_][a-z0-9_]*'
+      none_of:
+        - '\bwhere\b'
+        - '\bcount\s*\('
+        - '\breturn_top\b'
+        - '\bfolder\s*\('
+        - '\bcabinet\s*\('
+        - '\bsearch\s+document\s+contains\b'
+    rationale: "An unfiltered, unbounded select returns the entire type, including all subtypes."
+    remediation: "Add a predicate, or bound the result set with ENABLE (RETURN_TOP n, OPTIMIZE_TOP n)."
+    doc_anchor: dql-029
+
+  - id: DQL-031
+    title: "Prefer TYPE()/type scoping over string comparison on r_object_type"
+    severity: info
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - "\\br_object_type\\s*(=|in)\\s*\\(?\\s*'"
+    rationale: >
+      Comparing r_object_type as a string does not express subtype intent and is easy to get wrong
+      when the hierarchy changes.
+    remediation: "Query the type directly, or use TYPE()/WITH (TYPE = ...) to express the intent."
+    doc_anchor: dql-031
+
+  # ── Java / DFC client rules ─────────────────────────────────────────────────
+
+  - id: DQL-010
+    title: "Close DFC collections in a finally block"
+    severity: blocker
+    scope: java
+    applies_to: all
+    detect:
+      all_of:
+        - '\.execute\s*\(\s*\w+\s*,\s*IDfQuery\.'
+      none_of:
+        - '\bfinally\b'
+    rationale: >
+      A leaked collection holds a server-side cursor. Leaks exhaust the session's query slots and
+      later queries block or fail — usually far from the code that caused it.
+    remediation: "Close the collection in a finally block, guarded by a DF_CLOSED_STATE check."
+    doc_anchor: dql-010
+
+  - id: DQL-020
+    title: "Use DF_READ_QUERY for SELECT statements"
+    severity: major
+    scope: java
+    applies_to: all
+    detect:
+      all_of:
+        - 'IDfQuery\.DF_EXEC_QUERY'
+        - '(?i)\bselect\b'
+    rationale: "DF_EXEC_QUERY on a SELECT is a correctness and performance smell."
+    remediation: "Use IDfQuery.DF_READ_QUERY for read-only queries."
+    doc_anchor: dql-020
+
+  - id: DQL-022
+    title: "Do not execute a query inside a loop (N+1)"
+    severity: blocker
+    scope: java
+    applies_to: all
+    detect:
+      all_of:
+        - '(?s)\b(for|while)\s*\([^)]*\)\s*\{[^}]{0,4000}?new\s+DfQuery\s*\('
+    rationale: >
+      One query per identifier turns a single round trip into thousands. This is the most common
+      Documentum performance defect in Java code.
+    remediation: >
+      Batch into a chunked IN list (Oracle limits IN lists to 1000 elements), or express the whole
+      thing as one DQL statement with a subquery so the set never leaves the server.
+    doc_anchor: dql-022
+
+  - id: DQL-023
+    title: "Do not build DQL from unvalidated input"
+    severity: blocker
+    scope: java
+    applies_to: all
+    detect:
+      any_of:
+        - '(?i)"\s*\+\s*(request|params?|input|userInput|query|arg)\w*\s*\+\s*"'
+        - '(?i)String\s+dql\s*=\s*"[^"]*"\s*\+\s*\w*(request|param|input)\w*'
+    rationale: "Concatenated DQL is a DQL-injection risk and defeats plan reuse."
+    remediation: >
+      Validate and escape input (double single quotes), use a query builder, or use parameterized
+      DFS queries.
+    doc_anchor: dql-023
+
+  - id: DQL-024
+    title: "Do not call getObject() inside a collection loop"
+    severity: major
+    scope: java
+    applies_to: all
+    detect:
+      all_of:
+        - '(?s)while\s*\(\s*\w+\.next\s*\(\s*\)\s*\)\s*\{[^}]{0,2000}?\.getObject\s*\('
+    rationale: "getObject() inside a result loop is an N+1 through the object layer."
+    remediation: "Project the attributes you need in the DQL instead of materializing objects."
+    doc_anchor: dql-024
+
+  - id: DQL-021
+    title: "Set an explicit batch size for large result sets"
+    severity: info
+    scope: java
+    applies_to: all
+    detect:
+      all_of:
+        - 'new\s+DfQuery\s*\('
+      none_of:
+        - '\.setBatchSize\s*\('
+    rationale: >
+      The default batch size is often far too small for a large collection, turning one query into
+      thousands of network round trips.
+    remediation: "Call setBatchSize(n); 100–1000 is the usual band. Measure — it interacts with row width."
+    doc_anchor: dql-021
