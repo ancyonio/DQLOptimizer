@@ -242,6 +242,7 @@ Note that path-specific (`applyTo`-scoped) instruction files are honoured differ
 | Language/context-specific rules (DFC Java vs D2 XML vs `.dql` files) | `.github/instructions/*.instructions.md` with `applyTo` globs | Keeps the always-on file small; loads detail only when relevant. |
 | Cross-tool agent contract | `AGENTS.md` | Honoured by Copilot and by other agentic tools; the correct home for build/test/lint commands. |
 | Repeatable parameterized operation | `.github/prompts/*.prompt.md` | Invoked as `/name`, supports `${input:...}` variables and tool pinning. |
+| Deep knowledge that must load **only when relevant** | `.github/skills/*/SKILL.md` | Progressive disclosure: only `name` and `description` sit in context; the body loads when the model judges the task relevant, and referenced files load only when read. Model-invoked, so a developer who asks "why is this query slow?" gets the method without knowing a `/command` exists. |
 | Delegated multi-step work | `.github/agents/*.agent.md` | Own toolset, own model, invocable in VS Code, Copilot CLI (`--agent`) and assignable to issues via cloud agent. |
 | Live repository facts | MCP server via `.vscode/mcp.json` and agent `mcp-servers` frontmatter | The only way to replace guesswork with evidence. |
 | Hard enforcement | GitHub Actions + `tools/dql_lint.py` | Model output cannot be a merge gate; deterministic rules can. |
@@ -251,9 +252,9 @@ Note that path-specific (`applyTo`-scoped) instruction files are honoured differ
 Instruction content competes with the user's actual code for context. The design therefore enforces:
 
 - `copilot-instructions.md` ≤ ~150 lines. It contains the **irreducible core**: the mental model, the top-10 rules, the guardrails, and pointers to detail files.
-- Detail lives in `docs/` and is pulled in **on demand** by prompt files via markdown links and `#file:` references, not loaded ambiently.
+- Detail lives in `docs/` and is pulled in **on demand** — by prompt files via markdown links and `#file:` references, and by skills, whose bodies and referenced files load only when the model selects them. `docs/` remains the single source for rule and model content; skills navigate to it and add procedure rather than restating it, so there is one home per fact.
 - `applyTo` globs are narrow. `applyTo: "**"` is used exactly once, deliberately, in `dql-core.instructions.md`.
-- The full rule catalogue — 33 rules, of which 23 are machine-detected and 10 are review judgement — is **never** loaded ambiently. The linter carries the detected ones deterministically and the agent reads `docs/dql-antipatterns.md` only when triaging.
+- The full rule catalogue — 33 rules, of which 24 are machine-detected (23 in `rules.yaml` plus `DQL-000`, emitted by the linter itself) and 9 are review judgement — is **never** loaded ambiently. The linter carries the detected ones deterministically, and the `dql-antipattern-catalogue` skill loads the index only when the model judges a triage task relevant, with `docs/dql-antipatterns.md` read on demand from there.
 
 ### 5.3 Model selection guidance
 
@@ -443,6 +444,8 @@ The workflow runs on changed files only for speed, and uploads SARIF so findings
 
 This is the core intellectual property of the solution — the seven-step loop encoded in `dql-optimizer.agent.md` and `/dql-optimize`.
 
+Its **operational home is `.github/skills/dql-optimization-method/SKILL.md`**, which is what the model actually loads and follows; this section is the specification of that skill. Change them together.
+
 ### Step 1 — Establish ground truth
 Call `dctm_repo_profile`. Record CS version, RDBMS, and whether the session is superuser (which changes whether security views are in play). **If grounding is unavailable, declare it now** and tag every subsequent claim `[HEURISTIC]`.
 
@@ -606,6 +609,11 @@ dql-copilot-optimizer/
 │   │   ├── dql-regression-harness.prompt.md   /dql-regression-harness
 │   │   ├── dql-batch-triage.prompt.md         /dql-batch-triage
 │   │   └── dql-explain-to-dba.prompt.md       /dql-explain-to-dba
+│   ├── skills/
+│   │   ├── dql-optimization-method/           The seven-step method (§11), model-invoked
+│   │   ├── dql-antipattern-catalogue/         Rule index & triage procedure
+│   │   ├── documentum-schema-model/           Join-set computation procedure
+│   │   └── dql-plan-reading/                  Plan → DQL cause and effect
 │   ├── agents/
 │   │   ├── dql-optimizer.agent.md             Flagship optimization agent
 │   │   ├── dql-reviewer.agent.md              Read-only reviewer

@@ -52,6 +52,7 @@ Then open the repository in VS Code with Copilot and try:
 | Layer | Files | Delivers |
 |---|---|---|
 | **Knowledge** | `.github/copilot-instructions.md`, `.github/instructions/*` | Every Copilot completion and chat turn grounded in Documentum schema behaviour. No user action needed |
+| **Depth on demand** | `.github/skills/*/SKILL.md` | `dql-optimization-method`, `dql-antipattern-catalogue`, `documentum-schema-model`, `dql-plan-reading` — loaded by the model when relevant, so asking "why is this query slow?" gets the full method without knowing a `/command` exists |
 | **Workflow** | `.github/prompts/*.prompt.md` | `/dql-optimize`, `/dql-review`, `/dql-explain-plan`, `/dql-index-advisor`, `/dql-to-ftdql`, `/dql-regression-harness`, `/dql-batch-triage`, `/dql-explain-to-dba` |
 | **Autonomy** | `.github/agents/*.agent.md` | `dql-optimizer`, `dql-reviewer`, `dql-index-advisor`, `dql-benchmark-runner`, `dql-migration-scout` — in VS Code, Copilot CLI, and assignable to GitHub issues |
 | **Grounding** | `mcp/dctm-dql-mcp/`, `.vscode/mcp.json` | Real generated SQL, real plans, real schema, real timings. Turns advice into evidence |
@@ -157,6 +158,7 @@ SPEC.md                          Full solution specification
 AGENTS.md                        Cross-tool agent contract
 .github/copilot-instructions.md  Always-on core instructions
 .github/instructions/            Scoped knowledge (core, Oracle, SQL Server, DFC, D2/xPlore, repo facts)
+.github/skills/                  Model-invoked skills (method, catalogue, schema model, plan reading)
 .github/prompts/                 /dql-* workflow commands
 .github/agents/                  Specialist agents
 .github/workflows/               CI gate + cloud-agent environment setup

@@ -79,6 +79,7 @@ A PR that changes DQL must include:
 | `SPEC.md` | Full solution specification |
 | `.github/copilot-instructions.md` | Always-on core instructions |
 | `.github/instructions/` | `applyTo`-scoped knowledge files |
+| `.github/skills/` | Model-invoked skills: the optimization method, rule catalogue, schema model, plan reading |
 | `.github/prompts/` | `/dql-*` workflow commands |
 | `.github/agents/` | Specialist agents |
 | `docs/` | Rule catalogue, hint reference, schema model, governance |
