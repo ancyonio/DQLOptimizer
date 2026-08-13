@@ -1,6 +1,16 @@
 {
   "_comment": "Copy to dctm-mcp.config.json and edit. Never commit credentials — they come from env vars.",
 
+  "_required": [
+    "This file is REQUIRED, not optional. The production interlock fails closed: without it, or",
+    "with a DCTM_DOCBASE that is not listed below, every execution-bearing tool refuses and the",
+    "agent is limited to [HEURISTIC] claims. That is the safe default, not a malfunction — but it",
+    "does mean 'grounding stopped working' is usually 'this file is missing or the docbase name",
+    "does not match'. dctm_repo_profile.production_reason tells you which.",
+    "Every repository entry must declare production explicitly; an entry without the key is",
+    "treated as production."
+  ],
+
   "max_rows": 1000,
   "schema_cache_ttl_seconds": 900,
 
@@ -37,7 +47,7 @@
   },
 
   "_production_note": [
-    "The production interlock is enforced in server.py, not by prompt. Setting DCTM_ALLOW_PRODUCTION=true",
+    "The production interlock is enforced in dctm_dql_mcp/policy.py, not by prompt. Setting DCTM_ALLOW_PRODUCTION=true",
     "overrides it and should require a documented, time-boxed approval — the default is false and",
     "should stay false. Production grounding is intended to be metadata and plan-cache reads only",
     "(dctm_slow_queries, dctm_statistics, dctm_indexes), which do not execute application queries."

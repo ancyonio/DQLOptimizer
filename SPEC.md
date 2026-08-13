@@ -253,7 +253,7 @@ Instruction content competes with the user's actual code for context. The design
 - `copilot-instructions.md` ≤ ~150 lines. It contains the **irreducible core**: the mental model, the top-10 rules, the guardrails, and pointers to detail files.
 - Detail lives in `docs/` and is pulled in **on demand** by prompt files via markdown links and `#file:` references, not loaded ambiently.
 - `applyTo` globs are narrow. `applyTo: "**"` is used exactly once, deliberately, in `dql-core.instructions.md`.
-- The full 40-rule catalogue is **never** loaded ambiently — the linter carries it deterministically and the agent reads it only when triaging.
+- The full rule catalogue — 33 rules, of which 23 are machine-detected and 10 are review judgement — is **never** loaded ambiently. The linter carries the detected ones deterministically and the agent reads `docs/dql-antipatterns.md` only when triaging.
 
 ### 5.3 Model selection guidance
 
@@ -277,8 +277,8 @@ Model names change frequently; agent files therefore specify model **only** wher
 | `.github/copilot-instructions.md` | (always) | Core mental model, top rules, guardrails, output contract. | ≤150 lines |
 | `AGENTS.md` | (always) | Agent contract: how to lint, test, benchmark; what never to do. | ≤120 lines |
 | `.github/instructions/dql-core.instructions.md` | `**` | Full DQL syntax and semantics guardrails; the "DQL is not SQL" rules. | ≤200 lines |
-| `.github/instructions/dql-oracle.instructions.md` | `**/*.{dql,sql,java,xml}` | Oracle-specific translation, hints, plan reading. | ≤120 lines |
-| `.github/instructions/dql-sqlserver.instructions.md` | `**/*.{dql,sql,java,xml}` | SQL Server–specific translation, hints, plan reading. | ≤120 lines |
+| `.github/instructions/dql-oracle.instructions.md` | `**/*.{dql,sql,java,xml,json,properties}` | Oracle-specific translation, hints, plan reading. | ≤120 lines |
+| `.github/instructions/dql-sqlserver.instructions.md` | `**/*.{dql,sql,java,xml,json,properties}` | SQL Server–specific translation, hints, plan reading. | ≤120 lines |
 | `.github/instructions/dfc-java.instructions.md` | `**/*.java` | DFC/DFS client patterns: collections, batch size, session policy. | ≤120 lines |
 | `.github/instructions/d2-xplore.instructions.md` | `**/*.{xml,json,properties}` | D2 config queries and xPlore/FTDQL routing. | ≤120 lines |
 | `.github/instructions/repo-facts.instructions.md` | `**` | **Per-deployment.** CS version, RDBMS, custom type hierarchy, known hot tables. Maintained by the platform team. | ≤80 lines |
@@ -381,14 +381,14 @@ MCP servers for the cloud agent are declared in the agent's `mcp-servers` frontm
 
 | Tool | Input | Output | Notes |
 |---|---|---|---|
-| `dctm_repo_profile` | — | CS version, RDBMS + version, docbase name, `production` flag, session user, superuser status | Called first by every agent; determines which rules and hints are valid |
+| `dctm_repo_profile` | — | CS version, RDBMS + version, docbase name, `production` flag and the reason for it, session user, superuser status, `unverified_fields` | Called first by every agent; determines which rules and hints are valid. Facts the server has not verified are returned as `null` and listed in `unverified_fields` — never as a plausible default, because the guardrails downstream depend on knowing what is unknown |
 | `dql_validate` | `dql` | `{valid, error, statement_type}` | Rejects any non-`SELECT` statement before it reaches the server |
 | `dql_generated_sql` | `dql` | Vendor SQL string | Implemented via `EXECUTE get_last_sql` after a bounded-cost execution; requires superuser or equivalent privilege on the *non-production* repository |
-| `dql_explain_plan` | `dql` \| `sql` | Normalized plan tree + cost/cardinality/access-path per node | Oracle: `EXPLAIN PLAN` / `DBMS_XPLAN`. SQL Server: `SET SHOWPLAN_XML`. Normalized to one JSON shape so prompts are vendor-agnostic |
+| `dql_explain_plan` | `dql` \| `sql` (exactly one) | Normalized plan tree + cost/cardinality/access-path per node, plus the SQL actually explained | Oracle: `EXPLAIN PLAN` / `DBMS_XPLAN`. SQL Server: `SET SHOWPLAN_XML`. Normalized to one JSON shape so prompts are vendor-agnostic. The `dql` path executes the statement once to obtain its generated SQL, so it requires the `dfc` backend and is non-production only; without `dfc` it refuses rather than planning a statement it cannot translate |
 | `dctm_type_schema` | `type_name` | Full inheritance chain, attribute list with single/repeating flag, underlying `_s`/`_r` tables and views | The single most valuable tool — the type hierarchy is what developers cannot see |
 | `dctm_indexes` | `type_name` \| `table_name` | Documentum-managed and DBA-created indexes, columns, uniqueness, and (where available) usage statistics | |
 | `dctm_statistics` | `table_name` | Row count, last-analyzed timestamp, column cardinality/histogram summary | Stale statistics are a top-5 root cause and are trivially detectable here |
-| `dql_measure` | `dql`, `runs`, `mode` | Elapsed ms per run, rows returned, cold/warm split | **Disabled when `production: true`.** Enforces a statement timeout |
+| `dql_measure` | `dql`, `runs`, `mode` (`warm` \| `cold`) | Elapsed ms per run, median/min/max, relative spread, rows returned; `warm` discards a warm-up run, `cold` reports the first execution | **Disabled unless the repository is positively classified `production: false`.** Enforces a statement timeout. `cold` does not clear any database or OS cache, which the server cannot control, and says so in its result |
 | `dctm_registered_tables` | — | Registered external tables available to DQL | |
 | `dctm_slow_queries` | `since`, `top_n` | Slow-query extract from Oracle AWR / SQL Server Query Store, mapped back to DQL where identifiable | Read-only; the input to `/dql-batch-triage` |
 
@@ -396,9 +396,9 @@ MCP servers for the cloud agent are declared in the agent's `mcp-servers` frontm
 
 | Control | Implementation |
 |---|---|
-| Read-only enforcement | Statement-type allowlist (`SELECT` only) applied **before** transport; the DQL is parsed, not pattern-matched, to prevent comment-based evasion |
+| Read-only enforcement | Statement-type allowlist (`SELECT` only) applied **before** transport. Comments are stripped and string literals are masked before inspection, so neither a comment nor a data value can smuggle a mutating keyword past the gate — or trip it. A query whose data contains the word `UPDATE` is a normal query |
 | Least privilege | Dedicated repository account with read access to the target types and no superuser rights in production; separate elevated account for the non-production `get_last_sql` path only |
-| Production interlock | `production: true` disables `dql_measure` and `dql_generated_sql`; the agent is instructed to state this limitation rather than work around it |
+| Production interlock | **Fails closed.** `dql_measure`, `dql_generated_sql`, `dql_result_checksum` and DQL-sourced plans are enabled only when the config file positively classifies the connected docbase as `production: false`. A missing or unreadable config, an unset docbase, a docbase that is not listed, an ambiguous case-insensitive match, or a listed entry with no `production` key are all treated as production. The refusal carries the reason, so the agent states the limitation rather than silently downgrading its evidence |
 | Cost ceiling | Server-side statement timeout (default 30 s) and `ENABLE(RETURN_TOP n)` injection on exploratory executions |
 | Data minimization | Result **values** are never returned to the model — only row counts, timings and shapes. This is a firm boundary: the grounding layer returns metadata and metrics, never content |
 | Audit | Every tool call logged with caller, timestamp, statement, and outcome |
@@ -628,11 +628,13 @@ dql-copilot-optimizer/
 │   └── rules.yaml                             Machine-readable catalogue
 ├── mcp/dctm-dql-mcp/
 │   ├── README.md                              Build & deploy
-│   ├── server.py                              MCP server implementation
-│   ├── dctm-mcp.config.example.json           Repository/environment config
-│   └── requirements.txt
+│   ├── pyproject.toml                         Package metadata & entry point
+│   ├── dctm_dql_mcp/
+│   │   ├── policy.py                          Config + safety layer (no MCP dependency)
+│   │   └── server.py                          MCP tool surface
+│   └── dctm-mcp.config.example.json           Repository/environment config
 ├── samples/                                   Before/after calibration examples
-└── tests/                                     Linter unit tests
+└── tests/                                     Linter and MCP-policy unit tests
 ```
 
 ---

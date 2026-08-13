@@ -1,6 +1,6 @@
 [project]
 name = "dctm-dql-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "MCP grounding server for Documentum DQL optimization — read-only, metadata and metrics only."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,11 +15,13 @@ sqlserver = ["pyodbc>=5.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-dctm-dql-mcp = "server:main"
+dctm-dql-mcp = "dctm_dql_mcp.server:main"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+# A package, not a top-level `server` module: installing this alongside anything else must not
+# be able to shadow, or be shadowed by, a generically named module in site-packages.
 [tool.setuptools]
-py-modules = ["server"]
+packages = ["dctm_dql_mcp"]

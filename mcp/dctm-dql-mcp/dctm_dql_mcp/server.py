@@ -5,14 +5,18 @@ dctm-dql-mcp — MCP grounding server for Documentum DQL optimization.
 This is the layer that turns advice into evidence. Without it the agent can only produce
 [HEURISTIC] claims; with it, it can produce [MEASURED] and [PLAN-DERIVED] ones.
 
-Safety model (enforced here, in code — not in a prompt):
-  * SELECT-only. Statement type is determined after comment stripping, so comment-based
-    evasion does not work.
+Safety model (enforced in code — not in a prompt; see policy.py, which is unit-tested):
+  * SELECT-only. Statement type is determined after comment stripping and string-literal masking,
+    so neither a comment nor a data value can smuggle a keyword past the gate — or trip it.
   * No repository content or attribute values ever leave this process. Tools return metadata,
     row counts, timings and plan shapes only.
-  * Repositories flagged production: true in the config disable dql_measure and dql_generated_sql.
+  * The production interlock fails closed: an unclassified repository is treated as production,
+    which disables dql_measure, dql_generated_sql, dql_result_checksum and DQL-sourced plans.
   * Every execution carries a statement timeout and an injected RETURN_TOP ceiling.
   * Every call is logged with caller, statement and outcome.
+
+Facts this server has not verified are reported as null, never as a plausible default. An agent
+that receives null must say it does not know.
 
 Backends are pluggable and independently optional. The server reports which capabilities are
 actually live via dctm_repo_profile, so the agent can tell the user what it cannot verify:
@@ -25,16 +29,23 @@ Run:  uvx --from ./mcp/dctm-dql-mcp dctm-dql-mcp
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import re
+import statistics
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+
+from .policy import (
+    Config,
+    Refused,
+    bound,
+    require_non_production_error,
+    require_readonly_sql,
+    require_select,
+    statement_type,
+)
 
 log = logging.getLogger("dctm-dql-mcp")
 logging.basicConfig(
@@ -43,44 +54,6 @@ logging.basicConfig(
 )
 
 mcp = FastMCP("dctm-dql")
-
-# ---------------------------------------------------------------------------------- config
-
-
-@dataclass
-class Config:
-    rest_url: str = ""
-    docbase: str = ""
-    user: str = ""
-    password: str = field(default="", repr=False)
-    production: bool = False
-    allow_production: bool = False
-    statement_timeout_s: int = 30
-    max_rows: int = 1000
-    schema_cache_ttl_s: int = 900
-    backends: dict[str, bool] = field(default_factory=lambda: {"rest": False, "dfc": False, "rdbms": False})
-
-    @classmethod
-    def load(cls) -> "Config":
-        cfg = cls(
-            rest_url=os.environ.get("DCTM_REST_URL", ""),
-            docbase=os.environ.get("DCTM_DOCBASE", ""),
-            user=os.environ.get("DCTM_USER", ""),
-            password=os.environ.get("DCTM_PASSWORD", ""),
-            allow_production=os.environ.get("DCTM_ALLOW_PRODUCTION", "false").lower() == "true",
-            statement_timeout_s=int(os.environ.get("DCTM_STATEMENT_TIMEOUT_SECONDS", "30")),
-        )
-        path = os.environ.get("DCTM_CONFIG")
-        if path and Path(path).exists():
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            repo = data.get("repositories", {}).get(cfg.docbase, {})
-            cfg.production = bool(repo.get("production", False))
-            cfg.max_rows = int(data.get("max_rows", cfg.max_rows))
-            cfg.schema_cache_ttl_s = int(data.get("schema_cache_ttl_seconds", cfg.schema_cache_ttl_s))
-            cfg.backends.update(data.get("backends", {}))
-        cfg.backends["rest"] = bool(cfg.rest_url)
-        return cfg
-
 
 CONFIG = Config.load()
 _cache: dict[str, tuple[float, Any]] = {}
@@ -96,61 +69,11 @@ def cached(key: str, ttl: int, producer):
     return value
 
 
-# ------------------------------------------------------------------------------- guardrails
-
-
-class Refused(Exception):
-    """Raised when a request is refused by policy. Never bypassable by prompt content."""
-
-
-COMMENT_BLOCK = re.compile(r"/\*.*?\*/", re.DOTALL)
-COMMENT_LINE = re.compile(r"--[^\n]*")
-
-
-def strip_comments(dql: str) -> str:
-    return COMMENT_LINE.sub(" ", COMMENT_BLOCK.sub(" ", dql)).strip()
-
-
-def statement_type(dql: str) -> str:
-    head = strip_comments(dql).lstrip()
-    m = re.match(r"([A-Za-z_]+)", head)
-    return (m.group(1) if m else "").upper()
-
-
-def require_select(dql: str) -> str:
-    """Reject anything that is not a single SELECT. Determined after comment stripping."""
-    clean = strip_comments(dql)
-    kind = statement_type(clean)
-    if kind != "SELECT":
-        raise Refused(f"Refused: only SELECT statements are permitted (got {kind or 'empty'}).")
-    # Reject stacked statements — a trailing ';' with anything after it.
-    body = clean.rstrip().rstrip(";")
-    if ";" in body:
-        raise Refused("Refused: multiple statements in one request are not permitted.")
-    forbidden = ("EXEC_SQL", "EXECUTE ", "UPDATE ", "DELETE ", "CREATE ", "DROP ", "ALTER ", "GRANT ")
-    upper = f" {body.upper()} "
-    for token in forbidden:
-        if token in upper:
-            raise Refused(f"Refused: statement contains a forbidden construct ({token.strip()}).")
-    return body
-
-
 def require_non_production(tool: str) -> None:
-    if CONFIG.production and not CONFIG.allow_production:
-        raise Refused(
-            f"Refused: {tool} is disabled against the production repository "
-            f"'{CONFIG.docbase}'. Report this limitation to the user rather than working around it."
-        )
-
-
-def bound(dql: str, limit: int | None = None) -> str:
-    """Inject a RETURN_TOP ceiling on exploratory executions if the author did not set one."""
-    n = limit or CONFIG.max_rows
-    if re.search(r"\breturn_top\b", dql, re.IGNORECASE):
-        return dql
-    if re.search(r"\benable\s*\(", dql, re.IGNORECASE):
-        return re.sub(r"\benable\s*\(", f"ENABLE (RETURN_TOP {n}, ", dql, count=1, flags=re.IGNORECASE)
-    return f"{dql} ENABLE (RETURN_TOP {n})"
+    """Refuse an execution-bearing tool unless the repository is positively classified safe."""
+    message = require_non_production_error(CONFIG, tool)
+    if message:
+        raise Refused(message)
 
 
 def audit(tool: str, **fields) -> None:
@@ -160,7 +83,7 @@ def audit(tool: str, **fields) -> None:
 # --------------------------------------------------------------------------------- backends
 #
 # The functions below are the integration seam. Each raises NotImplementedError until wired to
-# your environment. They are deliberately small so the safety layer above stays the only place
+# your environment. They are deliberately small so the policy layer stays the only place
 # policy is enforced.
 
 
@@ -176,7 +99,9 @@ def _dfc_get_last_sql() -> str:
     """Return the SQL Documentum generated for the last statement in this session."""
     raise NotImplementedError(
         "Wire _dfc_get_last_sql() to a DFC bridge that runs: EXECUTE get_last_sql. "
-        "Requires an elevated account on the NON-PRODUCTION repository."
+        "Requires an elevated account on the NON-PRODUCTION repository. "
+        "The bridge must hold the same session used by _rest_query, or get_last_sql returns "
+        "another session's statement."
     )
 
 
@@ -203,6 +128,31 @@ def _dctm_describe(type_name: str) -> dict:
     )
 
 
+def _dctm_session_facts() -> dict:
+    """Return verified session facts. Until wired, nothing about the session is known.
+
+    Must return {'content_server_version', 'rdbms', 'rdbms_version', 'is_superuser'}. Returning a
+    guess here defeats the guardrail that forbids reporting a superuser benchmark as
+    representative, so an unwired backend reports null rather than a plausible default.
+    """
+    raise NotImplementedError(
+        "Wire _dctm_session_facts() to the REST server-info endpoint or DFC "
+        "(dmAPI 'get,c,serverconfig,r_server_version' and a dm_user lookup for user_privileges). "
+        "Return {'content_server_version','rdbms','rdbms_version','is_superuser'}."
+    )
+
+
+def _session_facts_or_unknown() -> tuple[dict, list[str]]:
+    """Verified session facts, or nulls plus the list of fields that could not be verified."""
+    fields = ["content_server_version", "rdbms", "rdbms_version", "is_superuser"]
+    try:
+        facts = _dctm_session_facts()
+    except NotImplementedError:
+        return {f: None for f in fields}, list(fields)
+    resolved = {f: facts.get(f) for f in fields}
+    return resolved, [f for f, v in resolved.items() if v is None]
+
+
 # ------------------------------------------------------------------------------------ tools
 
 
@@ -212,29 +162,47 @@ def dctm_repo_profile() -> dict:
     Environment facts every agent must fetch first: Content Server version, RDBMS, docbase,
     session identity, superuser status, production flag, and which grounding capabilities are
     actually available. Call this before making any version-specific or measured claim.
+
+    Any field returned as null is UNVERIFIED. Do not substitute a plausible value for it: say the
+    fact is unknown, and do not apply RDBMS-specific advice when `rdbms` is null.
     """
-    audit("dctm_repo_profile", docbase=CONFIG.docbase)
+    audit("dctm_repo_profile", docbase=CONFIG.docbase, production=CONFIG.production)
+    facts, unverified = _session_facts_or_unknown()
+    executable = not CONFIG.grounding_blocked
     capabilities = {
-        "generated_sql": CONFIG.backends.get("dfc", False) and not CONFIG.production,
-        "explain_plan": CONFIG.backends.get("rdbms", False),
+        "generated_sql": CONFIG.backends.get("dfc", False) and executable,
+        "explain_plan_from_sql": CONFIG.backends.get("rdbms", False),
+        # A plan for a DQL statement needs the statement translated first, which means executing
+        # it through the DFC bridge — so it carries the same non-production requirement.
+        "explain_plan_from_dql": (
+            CONFIG.backends.get("rdbms", False) and CONFIG.backends.get("dfc", False) and executable
+        ),
         "statistics": CONFIG.backends.get("rdbms", False),
-        "measure": CONFIG.backends.get("rest", False) and not CONFIG.production,
+        "measure": CONFIG.backends.get("rest", False) and executable,
+        "result_checksum": CONFIG.backends.get("rest", False) and executable,
         "type_schema": CONFIG.backends.get("rest", False) or CONFIG.backends.get("dfc", False),
     }
     return {
-        "docbase": CONFIG.docbase or "<unconfigured>",
+        "docbase": CONFIG.docbase or None,
         "production": CONFIG.production,
-        "content_server_version": "<populate from backend>",
-        "rdbms": "<oracle|sqlserver>",
-        "rdbms_version": "<populate from backend>",
-        "session_user": CONFIG.user or "<unconfigured>",
-        "is_superuser": False,
+        "production_reason": CONFIG.production_reason,
+        "matched_repository": CONFIG.matched_repository,
+        "grounding_blocked": CONFIG.grounding_blocked,
+        "content_server_version": facts["content_server_version"],
+        "rdbms": facts["rdbms"],
+        "rdbms_version": facts["rdbms_version"],
+        "session_user": CONFIG.user or None,
+        "is_superuser": facts["is_superuser"],
+        "unverified_fields": unverified,
         "backends": CONFIG.backends,
         "capabilities": capabilities,
         "statement_timeout_seconds": CONFIG.statement_timeout_s,
         "note": (
-            "Capabilities reported false are genuinely unavailable. Tag any claim that would have "
-            "needed them [HEURISTIC] and say so — do not substitute an estimate for a measurement."
+            "Capabilities reported false are genuinely unavailable, and fields in "
+            "unverified_fields are unknown rather than absent. Tag any claim that would have "
+            "needed them [HEURISTIC] and say so — do not substitute an estimate for a "
+            "measurement, or a default for an unverified fact. In particular: if is_superuser is "
+            "null, you cannot claim a timing is representative of an end user."
         ),
     }
 
@@ -260,29 +228,74 @@ def dql_generated_sql(dql: str) -> dict:
     Return the vendor SQL that the Content Server generates for this DQL, via EXECUTE get_last_sql.
     This is the single most valuable grounding call: it makes the hidden type-hierarchy joins,
     repeating-attribute joins and security views visible. Non-production only.
+
+    The statement is executed with RETURN_TOP 1 before get_last_sql is read, so the SQL returned
+    is the SQL for THIS statement. Note that the injected ceiling appears in the generated SQL as
+    a rownum/TOP predicate that the original statement would not have.
     """
     body = require_select(dql)
     require_non_production("dql_generated_sql")
+    if not CONFIG.backends.get("dfc"):
+        raise Refused(
+            "Refused: dql_generated_sql needs the dfc backend (EXECUTE get_last_sql), which is "
+            "not configured. Report this as unavailable rather than describing the SQL from memory."
+        )
     audit("dql_generated_sql", dql=body[:200])
     _rest_query(bound(body, limit=1))
-    return {"dql": body, "generated_sql": _dfc_get_last_sql()}
+    return {
+        "dql": body,
+        "generated_sql": _dfc_get_last_sql(),
+        "note": (
+            "Executed with an injected RETURN_TOP 1 ceiling; the corresponding row-limit predicate "
+            "in the generated SQL is an artefact of this tool, not of the original statement."
+        ),
+    }
 
 
 @mcp.tool()
 def dql_explain_plan(dql: str = "", sql: str = "") -> dict:
     """
-    Return a normalized execution plan for a DQL statement (translated first) or for raw SQL.
-    Plan nodes carry operation, object, estimated vs actual rows, cost and access path — compare
-    estimated against actual to detect the stale-statistics case before proposing any rewrite.
+    Return a normalized execution plan, either for raw SQL or for a DQL statement (which is
+    translated to SQL first). Plan nodes carry operation, object, estimated vs actual rows, cost
+    and access path — compare estimated against actual to detect the stale-statistics case before
+    proposing any rewrite.
+
+    Pass exactly one of dql or sql. Explaining a DQL statement requires the dfc backend, because
+    the statement must be executed once to obtain its generated SQL; that path is non-production
+    only. Passing sql explains exactly what you passed and executes no DQL.
     """
-    if dql:
-        target = _dfc_get_last_sql() if CONFIG.backends.get("dfc") else require_select(dql)
-    elif sql:
-        target = sql
-    else:
+    if dql and sql:
+        raise Refused("Refused: pass either dql or sql, not both — the plans would be ambiguous.")
+    if not dql and not sql:
         raise Refused("Refused: provide either dql or sql.")
-    audit("dql_explain_plan", target=target[:200])
-    return _rdbms_explain(target)
+
+    if dql:
+        body = require_select(dql)
+        require_non_production("dql_explain_plan")
+        if not CONFIG.backends.get("dfc"):
+            raise Refused(
+                "Refused: explaining a DQL statement requires the dfc backend to translate it to "
+                "SQL first. Without it this tool would be planning some other statement. Either "
+                "configure dfc, or obtain the SQL another way and pass it as sql=."
+            )
+        audit("dql_explain_plan", source="dql", dql=body[:200])
+        # Execute THIS statement, then read back its SQL. Reading get_last_sql without executing
+        # first returns whatever ran previously in the session — a plan for the wrong query.
+        _rest_query(bound(body, limit=1))
+        target = _dfc_get_last_sql()
+        source = "generated_from_dql"
+    else:
+        target = require_readonly_sql(sql)
+        audit("dql_explain_plan", source="sql", sql=target[:200])
+        source = "caller_supplied_sql"
+
+    if not CONFIG.backends.get("rdbms"):
+        raise Refused(
+            "Refused: dql_explain_plan needs the rdbms backend, which is not configured. "
+            "Report the plan as unavailable and tag any related claim [HEURISTIC]."
+        )
+    plan = _rdbms_explain(target)
+    return {"source": source, "explained_sql": target, "plan": plan}
 
 
 @mcp.tool()
@@ -324,31 +337,50 @@ def dctm_statistics(table_name: str) -> dict:
 @mcp.tool()
 def dql_measure(dql: str, runs: int = 5, mode: str = "warm") -> dict:
     """
-    Execute a bounded SELECT against the non-production repository and return timing and row-count
-    only — never row values. Reports cold and warm runs separately and the median plus spread of
-    warm runs. Disabled against production. This is the only tool that produces [MEASURED] evidence.
+    Execute a bounded SELECT against a non-production repository and return timing and row-count
+    only — never row values. Disabled unless the repository is positively classified non-production.
+    This is the only tool that produces [MEASURED] evidence.
+
+    mode="warm" (default) performs one discarded warm-up execution, then `runs` measured ones, so
+    the numbers describe steady state. mode="cold" performs no warm-up and reports every run,
+    including the first; it shows first-execution cost but does NOT clear any database or OS cache,
+    which this tool cannot control — say so when reporting a cold result.
     """
     body = require_select(dql)
     require_non_production("dql_measure")
+    if mode not in ("warm", "cold"):
+        raise Refused(f"Refused: mode must be 'warm' or 'cold' (got {mode!r}).")
+    if not CONFIG.backends.get("rest"):
+        raise Refused(
+            "Refused: dql_measure needs the rest backend, which is not configured. "
+            "Tag the claim [HEURISTIC] and say that no measurement was possible."
+        )
     runs = max(1, min(int(runs), 20))
     audit("dql_measure", dql=body[:200], runs=runs, mode=mode)
+
+    bounded = bound(body, limit=CONFIG.max_rows)
+    warmup_ms: float | None = None
+    if mode == "warm":
+        warmup_ms = round(float(_rest_query(bounded)["elapsed_ms"]), 1)
 
     timings: list[float] = []
     rows = 0
     columns: list[str] = []
     for _ in range(runs):
-        result = _rest_query(bound(body))
+        result = _rest_query(bounded)
         timings.append(float(result["elapsed_ms"]))
         rows = int(result["rows"])
         columns = result.get("columns", [])
 
-    ordered = sorted(timings)
-    median = ordered[len(ordered) // 2]
+    median = statistics.median(timings)
     spread = (max(timings) - min(timings)) / median if median else 0.0
+    facts, unverified = _session_facts_or_unknown()
     return {
         "dql": body,
+        "executed_dql": bounded,
         "runs": runs,
         "mode": mode,
+        "warmup_ms": warmup_ms,
         "rows_returned": rows,
         "columns": columns,
         "elapsed_ms": {
@@ -359,13 +391,16 @@ def dql_measure(dql: str, runs: int = 5, mode: str = "warm") -> dict:
         },
         "relative_spread": round(spread, 3),
         "inconclusive": spread > 0.20,
-        "identity": CONFIG.user,
-        "is_superuser": False,
+        "identity": CONFIG.user or None,
+        "is_superuser": facts["is_superuser"],
+        "unverified_fields": unverified,
         "docbase": CONFIG.docbase,
         "note": (
             "Values are never returned. If inconclusive is true, variance exceeded 20% — report the "
             "result as inconclusive and recommend more runs or a quieter environment rather than "
-            "presenting a noisy median as a finding."
+            "presenting a noisy median as a finding. If is_superuser is null, session privilege is "
+            "unverified: state that the timing may not reflect ACL evaluation for an end user. "
+            "A RETURN_TOP ceiling was injected unless the statement already had one; see executed_dql."
         ),
     }
 
@@ -413,8 +448,17 @@ def main() -> None:
         "dctm-dql-mcp starting — docbase=%s production=%s backends=%s",
         CONFIG.docbase or "<unconfigured>", CONFIG.production, CONFIG.backends,
     )
-    if CONFIG.production and not CONFIG.allow_production:
-        log.warning("Production repository detected: dql_measure and dql_generated_sql are disabled.")
+    if CONFIG.grounding_blocked:
+        log.warning(
+            "Execution-bearing tools are DISABLED: %s "
+            "(dql_measure, dql_generated_sql, dql_result_checksum and DQL-sourced plans)",
+            CONFIG.production_reason,
+        )
+    elif CONFIG.production:
+        log.warning(
+            "DCTM_ALLOW_PRODUCTION=true overrides the production interlock for '%s'. "
+            "This should be time-boxed and documented.", CONFIG.docbase,
+        )
     mcp.run()
 
 

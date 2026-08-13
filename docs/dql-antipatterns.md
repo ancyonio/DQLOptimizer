@@ -131,6 +131,10 @@ bounds transfer, not always work.
 
 Legitimately suppressed for batch jobs and exports bounded some other way.
 
+Scope: this rule fires only on a statement that **has** a `WHERE` clause. A statement with no
+predicate at all is the more serious defect and is reported once, as **DQL-029** — the two rules
+partition the problem rather than both firing on the same statement.
+
 ---
 
 ### DQL-007 — `FOLDER(..., DESCEND)` expands the subtree <a id="dql-007"></a>
@@ -278,6 +282,9 @@ fix the contention. Permitted only in contexts listed in `repo-facts.instruction
 
 An unfiltered, unbounded select returns the entire type including all subtypes. Add a predicate or
 bound the result set.
+
+This rule covers the no-`WHERE` case exclusively. Once the statement has a predicate but still no
+ceiling, the finding is **DQL-006** instead.
 
 ---
 

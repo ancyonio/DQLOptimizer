@@ -114,6 +114,17 @@ def test_dql_006_fires_on_unbounded_query():
     assert "DQL-006" in fired("SELECT r_object_id FROM my_contract WHERE i_latest_flag = TRUE")
 
 
+def test_dql_006_and_dql_029_partition_the_problem():
+    """One defect, one finding. An unfiltered statement is DQL-029 only, not DQL-029 + DQL-006."""
+    unfiltered = fired("SELECT r_object_id, object_name FROM my_invoice")
+    assert "DQL-029" in unfiltered
+    assert "DQL-006" not in unfiltered, "an unfiltered statement must not also be reported as unbounded"
+
+    filtered_unbounded = fired("SELECT r_object_id FROM my_invoice WHERE i_latest_flag = TRUE")
+    assert "DQL-006" in filtered_unbounded
+    assert "DQL-029" not in filtered_unbounded
+
+
 def test_dql_014_unconstrained_count():
     assert "DQL-014" in fired("SELECT count(*) FROM dm_sysobject")
     assert "DQL-014" not in fired("SELECT count(*) FROM my_contract WHERE i_latest_flag = TRUE")

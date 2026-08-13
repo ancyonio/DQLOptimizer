@@ -72,6 +72,31 @@ semantic delta. That is what makes the output safe to act on.
 
 ---
 
+## The two-tier design
+
+Every agent (`dql-optimizer`, `dql-reviewer`, `dql-index-advisor`, `dql-benchmark-runner`,
+`dql-migration-scout`) runs on top of two evidence sources. MCP changes *what evidence the agents
+can produce*, not whether they run.
+
+| | Deterministic linter ([`tools/dql_lint.py`](tools/dql_lint.py)) | MCP server (`dctm-dql-mcp`) |
+|---|---|---|
+| Needs a repository connection | No | Yes |
+| Provides | Rule IDs / anti-pattern detection | generated SQL, plans, schema, indexes, stats, timings, checksums |
+| Evidence tag it unlocks | `[HEURISTIC]` | `[PLAN-DERIVED]`, `[MEASURED]` |
+
+**Without MCP (offline, the default).** Everything that does not touch a live docbase works: the
+linter runs, the hidden `_s`/`_r` join graph is rendered from static knowledge, rewrites are
+proposed with their semantic delta, and DBA-recommendation DDL is emitted. The agent states that
+grounding is unavailable and tags every performance claim `[HEURISTIC]`.
+
+**With MCP (grounded, non-production only).** `dctm_repo_profile`, `dql_explain_plan`, `dql_measure`
+and friends become live, so the seven-step method runs fully — real SQL, real plans, real timings,
+and `dql_result_checksum` for semantic-equivalence proof. Claims upgrade to `[PLAN-DERIVED]` and
+`[MEASURED]`. Whatever backend is not wired is reported unavailable by `dctm_repo_profile`, so the
+agent degrades gracefully rather than guessing.
+
+---
+
 ## Install
 
 ### Option A — in-repo

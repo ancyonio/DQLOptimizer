@@ -111,9 +111,12 @@ rules:
     scope: dql
     applies_to: all
     detect:
+      # Requires a WHERE clause so this rule and DQL-029 partition the problem instead of
+      # double-reporting it: DQL-006 is "filtered but unbounded", DQL-029 is "not filtered at all".
       all_of:
         - '\bselect\b'
         - '\bfrom\b'
+        - '\bwhere\b'
       none_of:
         - '\breturn_top\b'
         - '\bcount\s*\('

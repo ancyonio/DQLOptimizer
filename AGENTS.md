@@ -35,7 +35,10 @@ uvx --from ./mcp/dctm-dql-mcp dctm-dql-mcp
 1. **Deterministic first.** Run `tools/dql_lint.py` before reasoning about a query. Its findings are
    ground truth for rule detection. Do not re-derive them; explain and remediate them.
 2. **Ground before you claim.** Call `dctm_repo_profile` first. If MCP tools are unavailable, say so
-   in the response and tag all claims `[HEURISTIC]`.
+   in the response and tag all claims `[HEURISTIC]`. A field returned as `null` (and listed in
+   `unverified_fields`) is **unknown, not absent**: do not apply RDBMS-specific advice when `rdbms`
+   is null, and do not call a timing representative when `is_superuser` is null. If a tool refuses,
+   quote its reason — refusals carry one — rather than downgrading your evidence silently.
 3. **Semantic equivalence is a gate, not a caveat.** Every rewrite states its semantic delta. A
    rewrite whose result set differs from the original is rejected unless the difference is the
    explicitly approved intent.
