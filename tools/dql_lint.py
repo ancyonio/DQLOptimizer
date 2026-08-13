@@ -15,6 +15,7 @@ Usage
     python tools/dql_lint.py --changed-only --base origin/main --format sarif --out r.sarif
     echo "SELECT * FROM dm_document" | python tools/dql_lint.py --stdin
     python tools/dql_lint.py --fail-on blocker src/     # CI gate
+    python tools/dql_lint.py --exclude 'samples/before/**' .   # skip fixture corpora
 
 Suppression
     -- dql-lint:disable=DQL-006 reason="preview list is inherently bounded upstream"
@@ -30,13 +31,14 @@ Exit codes
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass, field, asdict
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Iterable
 
 try:
@@ -296,24 +298,56 @@ def collect_suppressions(path: Path) -> tuple[dict[int, set[str]], list[Finding]
 # --------------------------------------------------------------------------------------- files
 
 
-def iter_files(targets: Iterable[str]) -> list[Path]:
+def is_excluded(path: Path, patterns: Iterable[str]) -> bool:
+    """Match a path against glob patterns. A directory pattern excludes everything under it.
+
+    Patterns are matched against the forward-slash form of the path, so the same pattern works
+    on Windows and CI. 'samples/before', 'samples/before/*' and 'samples/before/**' are equivalent.
+    """
+    candidates = {PurePath(path).as_posix()}
+    # A relative pattern must match whether the target was given as a relative or absolute path.
+    try:
+        candidates.add(Path(path).resolve().relative_to(Path.cwd()).as_posix())
+    except (ValueError, OSError):
+        pass
+    candidates = {c[2:] if c.startswith("./") else c for c in candidates}
+    for raw in patterns:
+        pat = raw.strip().replace("\\", "/").rstrip("/")
+        if pat.startswith("./"):
+            pat = pat[2:]
+        if not pat:
+            continue
+        # fnmatch's '*' spans '/', so '<dir>/*' already covers arbitrary depth.
+        if any(fnmatch.fnmatch(c, pat) or fnmatch.fnmatch(c, f"{pat}/*") for c in candidates):
+            return True
+    return False
+
+
+def iter_files(targets: Iterable[str], exclude: Iterable[str] = ()) -> list[Path]:
     out: list[Path] = []
     exts = DQL_FILE_EXT | SQL_FILE_EXT | JAVA_FILE_EXT | CONFIG_FILE_EXT
+    exclude = list(exclude)
     for target in targets:
         p = Path(target)
         if p.is_file():
             out.append(p)
         elif p.is_dir():
             for root, dirs, files in os.walk(p):
-                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                dirs[:] = [d for d in dirs
+                           if d not in SKIP_DIRS and not is_excluded(Path(root) / d, exclude)]
                 for f in files:
                     fp = Path(root) / f
                     if fp.suffix.lower() in exts:
                         out.append(fp)
-    return sorted(set(out))
+    return sorted({p for p in out if not is_excluded(p, exclude)})
 
 
-def changed_files(base: str) -> list[str]:
+def changed_files(base: str) -> list[str] | None:
+    """Files changed against `base`, or None if the diff could not be computed.
+
+    An empty list means 'nothing changed' and must stay distinct from None ('cannot tell') —
+    conflating the two makes --changed-only silently escalate into a full-repository scan.
+    """
     try:
         out = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD"],
@@ -321,7 +355,7 @@ def changed_files(base: str) -> list[str]:
         ).stdout
     except (subprocess.CalledProcessError, FileNotFoundError):
         sys.stderr.write(f"dql_lint: cannot diff against {base}; falling back to full scan\n")
-        return []
+        return None
     return [line for line in out.splitlines() if line.strip() and Path(line).exists()]
 
 
@@ -466,6 +500,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="gate vendor-specific rules")
     ap.add_argument("--changed-only", action="store_true", help="lint only files changed vs --base")
     ap.add_argument("--base", default="origin/main", help="base ref for --changed-only")
+    ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="skip paths matching this glob; repeatable "
+                         "(e.g. --exclude 'samples/before/**' for anti-pattern fixtures)")
     ap.add_argument("--stdin", action="store_true", help="lint a single DQL statement from stdin")
     args = ap.parse_args(argv)
 
@@ -478,10 +515,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.stdin:
         findings = lint_text(sys.stdin.read(), rules)
     else:
-        targets = changed_files(args.base) if args.changed_only else None
-        if args.changed_only and not targets:
-            targets = args.targets or ["."]
-        findings = lint(iter_files(targets or args.targets or ["."]), rules)
+        changed = changed_files(args.base) if args.changed_only else None
+        # changed == [] means nothing changed, so lint nothing. Only a failed diff (None)
+        # falls back to a full scan.
+        if args.changed_only and changed is not None:
+            paths = iter_files(changed, args.exclude)
+            if not paths:
+                sys.stderr.write(f"dql_lint: no lintable files changed vs {args.base}\n")
+        else:
+            paths = iter_files(args.targets or ["."], args.exclude)
+        findings = lint(paths, rules)
 
     rendered = {
         "text": lambda: render_text(findings),

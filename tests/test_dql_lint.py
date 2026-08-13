@@ -206,6 +206,48 @@ def test_before_corpus_produces_blockers():
         assert expected in ids, f"{expected} no longer fires on the calibration corpus"
 
 
+def test_exclude_skips_the_fixture_corpus():
+    """The CI gate excludes samples/before/; without that the deliberate fixtures fail the build."""
+    paths = dql_lint.iter_files([str(ROOT / "samples")], exclude=["samples/before/**"])
+    assert paths, "exclusion should not empty the whole sample tree"
+    assert not [p for p in paths if "before" in p.parts], "samples/before/ should be excluded"
+    assert dql_lint.lint(paths, RULES) == [], "the remaining sample tree should gate clean"
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["samples/before", "samples/before/", "samples/before/*", "samples/before/**"],
+)
+def test_exclude_directory_pattern_forms_are_equivalent(pattern):
+    assert dql_lint.is_excluded(Path("samples/before/contract-search.dql"), [pattern])
+    assert not dql_lint.is_excluded(Path("samples/after/contract-search.dql"), [pattern])
+
+
+def test_changed_only_with_no_changes_lints_nothing(tmp_path: Path, monkeypatch):
+    """An empty diff must lint nothing, not escalate into a full-repository scan."""
+    monkeypatch.setattr(dql_lint, "changed_files", lambda base: [])
+    monkeypatch.chdir(ROOT)
+    rc = dql_lint.main(["--changed-only", "--base", "irrelevant", "--fail-on", "blocker",
+                        "--format", "json", "--out", str(tmp_path / "r.json")])
+    assert rc == 0
+    import json
+    assert json.loads((tmp_path / "r.json").read_text())["findings"] == []
+
+
+def test_changed_only_falls_back_to_full_scan_when_diff_fails(tmp_path: Path, monkeypatch):
+    """A failed diff (None) is 'cannot tell' and must still scan, honouring --exclude."""
+    monkeypatch.setattr(dql_lint, "changed_files", lambda base: None)
+    monkeypatch.chdir(ROOT)
+    out = tmp_path / "r.json"
+    rc = dql_lint.main(["--changed-only", "--base", "nope", "--fail-on", "blocker",
+                        "--exclude", "samples/before/**",
+                        "--format", "json", "--out", str(out)])
+    import json
+    findings = json.loads(out.read_text())["findings"]
+    assert not [f for f in findings if "before" in f["path"]]
+    assert rc == 0, "a full scan with the fixture corpus excluded must not gate the build"
+
+
 def test_after_corpus_is_clean():
     findings = dql_lint.lint(dql_lint.iter_files([str(ROOT / "samples" / "after")]), RULES)
     assert findings == [], f"optimized corpus should be clean, got {[f.rule_id for f in findings]}"
