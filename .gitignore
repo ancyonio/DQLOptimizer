@@ -83,3 +83,6 @@ scratch/
 *.db-wal
 out/
 reports/
+
+# ---- TODOs ----
+docs/ToDo.md
