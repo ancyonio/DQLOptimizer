@@ -1,0 +1,70 @@
+SELECT
+    d.r_object_id,
+    d.object_name,
+    d.r_object_type,
+    d.r_creation_date,
+    d.r_modify_date,
+    d.owner_name,
+    d.a_status,
+    d.subject,
+    d.title,
+    d.i_chronicle_id,
+    d.r_version_label
+FROM dm_document d
+WHERE
+    d.r_object_type IN (
+        'dm_document',
+        'custom_contract',
+        'custom_invoice',
+        'custom_policy'
+    )
+    AND d.a_status IN ('ACTIVE', 'PENDING')
+    AND (
+        d.owner_name = 'john.smith'
+        OR d.owner_name IN (
+            SELECT u.user_name
+            FROM dm_user u
+            WHERE u.user_login_name IN (
+                'john.smith',
+                'contract_admin',
+                'document_admin'
+            )
+        )
+    )
+    AND (
+        d.r_creation_date >= DATE('01/01/2025')
+        OR d.r_modify_date >= DATE('01/01/2025')
+    )
+    AND (
+        d.object_name LIKE '%contract%'
+        OR d.title LIKE '%contract%'
+        OR d.subject LIKE '%contract%'
+    )
+    AND EXISTS (
+        SELECT 1
+        FROM custom_document_metadata m
+        WHERE m.document_id = d.r_object_id
+          AND (
+              m.metadata_type = 'LEGAL'
+              OR m.metadata_type = 'COMPLIANCE'
+          )
+          AND m.metadata_value IS NOT NULL
+    )
+    AND d.r_object_id IN (
+        SELECT r_object_id
+        FROM dm_sysobject
+        WHERE folder_id IN (
+            SELECT r_object_id
+            FROM dm_folder
+            WHERE object_name LIKE '%Contracts%'
+        )
+    )
+    AND d.r_object_id NOT IN (
+        SELECT r_object_id
+        FROM custom_document_exclusion e
+        WHERE e.exclusion_status = 'ACTIVE'
+    )
+ORDER BY
+    d.r_modify_date DESC,
+    d.object_name ASC
+ENABLE(ROW_BASED);

@@ -104,6 +104,273 @@ def test_rule_fires_on_bad_and_not_on_good(rule_id, bad, good):
     assert rule_id not in fired(good), f"{rule_id} false-positive on the corrected form"
 
 
+# ------------------------------------------------------------------ analyzer-backed rules
+#
+# DQL-015, DQL-032, DQL-033, DQL-034 and DQL-035 are decided by structural analyzers rather than
+# regexes. Their negative cases matter more than their positive ones: an analyzer that over-fires
+# is worse than no analyzer, because it teaches the guild to ignore the gate.
+
+BOUNDED = " ENABLE (RETURN_TOP 10, OPTIMIZE_TOP 10)"
+STEM = "SELECT r_object_id FROM my_contract WHERE "
+
+
+@pytest.mark.parametrize(
+    "case, dql, note_fragment",
+    [
+        ("duplicate predicate",
+         "contract_status = 'ACTIVE' AND contract_status = 'ACTIVE'", "stated twice"),
+        ("contradictory equality",
+         "contract_status = 'ACTIVE' AND contract_status = 'DRAFT'", "always empty"),
+        ("two lower bounds", "contract_value > 100 AND contract_value > 5", "two lower bounds"),
+        ("two upper bounds", "contract_value < 100 AND contract_value <= 900", "two upper bounds"),
+        ("empty numeric range", "contract_value > 900 AND contract_value < 100", "is empty"),
+        ("empty date range",
+         "invoice_date >= DATE('01/02/2026 00:00:00','mm/dd/yyyy hh:mi:ss') "
+         "AND invoice_date < DATE('01/01/2026 00:00:00','mm/dd/yyyy hh:mi:ss')", "is empty"),
+        ("subsumed LIKE prefixes",
+         "object_name LIKE 'inv%' AND object_name LIKE 'invoice%'", "subsumes"),
+        ("disjoint LIKE prefixes",
+         "object_name LIKE 'inv%' AND object_name LIKE 'contract%'", "cannot both hold"),
+    ],
+)
+def test_dql_033_fires_and_explains_which_pair(case, dql, note_fragment):
+    findings = [f for f in dql_lint.lint_text(STEM + dql + BOUNDED, RULES) if f.rule_id == "DQL-033"]
+    assert findings, f"DQL-033 should fire on {case}"
+    assert note_fragment in findings[0].rationale, (
+        f"{case}: the finding must name the specific pair, got {findings[0].rationale!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case, dql",
+    [
+        # The half-open range is the prescribed form in DQL-017. Reporting it would put two rules in
+        # direct conflict, so this is the single most important negative in the suite.
+        ("half-open date range",
+         "invoice_date >= DATE('01/01/2026 00:00:00','mm/dd/yyyy hh:mi:ss') "
+         "AND invoice_date < DATE('01/02/2026 00:00:00','mm/dd/yyyy hh:mi:ss')"),
+        ("non-empty numeric range", "contract_value > 5 AND contract_value < 900"),
+        ("distinct attributes", "contract_status = 'ACTIVE' AND owner_name = 'jsmith'"),
+        # A disjunction invalidates every subsumption inference, so the analyzer must decline.
+        ("top-level OR present",
+         "(contract_status = 'A' OR contract_status = 'B') AND owner_name = 'jsmith'"),
+        # Unorderable bounds: claiming an empty range here would be a guess.
+        ("bind parameters", "contract_value > :lo AND contract_value < :hi"),
+        ("unparseable date form", "invoice_date > DATE('now') AND invoice_date < DATE('today')"),
+        ("same value, different attributes", "title = 'x' AND subject = 'x'"),
+    ],
+)
+def test_dql_033_declines_what_it_cannot_prove(case, dql):
+    assert "DQL-033" not in fired(STEM + dql + BOUNDED), f"DQL-033 false-positive on {case}"
+
+
+def test_dql_034_fires_only_on_genuine_nesting():
+    nested = (STEM + "r_object_id IN (SELECT contract_id FROM my_link "
+                     "WHERE root_id IN (SELECT r_object_id FROM my_root WHERE region = 'EMEA'))")
+    assert "DQL-034" in fired(nested + BOUNDED)
+    # One level of IN (SELECT ...) is the prescribed remediation for DQL-008. If DQL-034 fired on it
+    # the catalogue would be telling authors to introduce a violation to fix another one.
+    single = STEM + "r_object_id IN (SELECT r_object_id FROM my_contract WHERE ANY kw = 'a')"
+    assert "DQL-034" not in fired(single + BOUNDED)
+
+
+def test_dql_034_does_not_fire_on_sibling_subqueries():
+    """Two IN subqueries side by side are depth 1, not depth 2."""
+    siblings = (STEM + "r_object_id IN (SELECT contract_id FROM my_link WHERE x = 1) "
+                       "AND owner_name IN (SELECT user_name FROM dm_user WHERE user_state = 0)")
+    assert "DQL-034" not in fired(siblings + BOUNDED)
+
+
+def test_dql_015_reports_only_multi_attribute_or_groups():
+    spanning = fired(STEM + "object_name = 'a' OR subject = 'a'" + BOUNDED)
+    assert "DQL-015" in spanning
+    # An OR on one attribute is an IN-list candidate, not a lost access path.
+    assert "DQL-015" not in fired(
+        STEM + "contract_status IN ('A', 'B') AND i_latest_flag = TRUE" + BOUNDED)
+    assert "DQL-015" not in fired(
+        STEM + "(contract_status = 'A' OR contract_status = 'B') AND i_latest_flag = TRUE" + BOUNDED)
+
+
+def test_dql_015_finds_or_groups_nested_in_parentheses():
+    nested = STEM + "i_latest_flag = TRUE AND (title = 'a' OR subject = 'b')" + BOUNDED
+    findings = [f for f in dql_lint.lint_text(nested, RULES) if f.rule_id == "DQL-015"]
+    assert findings, "an OR inside parentheses is still an OR spanning two attributes"
+    assert "subject" in findings[0].rationale and "title" in findings[0].rationale
+
+
+def test_dql_015_ignores_or_inside_a_string_literal():
+    """`'a or b'` is a value, not a disjunction. Literal masking is what makes this hold."""
+    assert "DQL-015" not in fired(STEM + "object_name = 'a or b'" + BOUNDED)
+
+
+def test_dql_035_distinguishes_uncorrelated_from_off_key():
+    uncorrelated = [f for f in dql_lint.lint_text(
+        STEM + "EXISTS (SELECT r_object_id FROM my_archive WHERE x = 1)" + BOUNDED, RULES)
+        if f.rule_id == "DQL-035"]
+    assert uncorrelated and "uncorrelated" in uncorrelated[0].rationale
+
+    off_key = [f for f in dql_lint.lint_text(
+        "SELECT c.r_object_id FROM my_contract c WHERE EXISTS (SELECT i.r_object_id "
+        "FROM my_invoice i WHERE i.contract_code = c.contract_code)" + BOUNDED, RULES)
+        if f.rule_id == "DQL-035"]
+    assert off_key and "rather than on r_object_id" in off_key[0].rationale
+
+
+def test_dql_035_accepts_a_key_correlated_exists():
+    """This is the target form of the DQL-013 rewrite, so it must be silent."""
+    good = ("SELECT c.r_object_id FROM my_contract c WHERE EXISTS (SELECT i.r_object_id "
+            "FROM my_invoice i WHERE i.contract_id = c.r_object_id)" + BOUNDED)
+    assert "DQL-035" not in fired(good)
+
+
+def test_dql_032_separates_projection_from_where_subqueries():
+    in_projection = ("SELECT r_object_id, (SELECT count(*) FROM my_invoice "
+                     "WHERE contract_id = c.r_object_id) FROM my_contract c "
+                     "WHERE c.i_latest_flag = TRUE" + BOUNDED)
+    assert "DQL-032" in fired(in_projection)
+    # A subquery in the WHERE clause is normal and is not this rule.
+    in_where = STEM + "r_object_id IN (SELECT contract_id FROM my_link WHERE x = 1)" + BOUNDED
+    assert "DQL-032" not in fired(in_where)
+
+
+@pytest.mark.parametrize(
+    "case, dql",
+    [
+        ("ACL table queried directly", "SELECT r_object_id, object_name FROM dm_acl WHERE x = 1"),
+        ("group membership explosion", STEM + "ANY i_all_users_names = 'legal_team'"),
+        ("ACL entry inspection", "SELECT r_accessor_name FROM dm_acl WHERE object_name = 'a'"),
+        ("acl_name predicate", STEM + "acl_name = 'contract_acl'"),
+        ("acl_domain predicate", STEM + "acl_domain = 'dm_dbo'"),
+    ],
+)
+def test_dql_036_fires_on_each_acl_form(case, dql):
+    assert "DQL-036" in fired(dql + BOUNDED), f"DQL-036 should fire on {case}"
+
+
+def test_dql_036_is_silent_on_a_query_that_leaves_security_to_the_views():
+    assert "DQL-036" not in fired(
+        STEM + "contract_status = 'ACTIVE' AND i_latest_flag = TRUE" + BOUNDED)
+
+
+def test_dql_012_fires_on_repeating_sort_only():
+    assert "DQL-012" in fired(STEM + "i_latest_flag = TRUE ORDER BY keywords" + BOUNDED)
+    assert "DQL-012" not in fired(STEM + "i_latest_flag = TRUE ORDER BY r_modify_date DESC" + BOUNDED)
+    # ANY + ORDER BY is common and often unavoidable; DQL-008/DQL-011 own that cost, not DQL-012.
+    assert "DQL-012" not in fired(
+        STEM + "ANY keywords = 'a' AND i_latest_flag = TRUE ORDER BY r_modify_date DESC" + BOUNDED)
+
+
+def test_analyzer_findings_carry_a_note():
+    """The note is what makes one rule id usable across several structural shapes."""
+    f = [x for x in dql_lint.lint_text(
+        STEM + "contract_status = 'A' AND contract_status = 'A'" + BOUNDED, RULES)
+        if x.rule_id == "DQL-033"][0]
+    assert "Found here:" in f.rationale
+
+
+def test_unknown_analyzer_name_is_rejected_at_load_time(tmp_path: Path):
+    """A typo in `analyzer:` must fail loudly, not silently disable the rule."""
+    bad = tmp_path / "rules.yaml"
+    bad.write_text(
+        'version: "0"\nrules:\n'
+        '  - id: DQL-999\n    title: t\n    severity: minor\n    scope: dql\n'
+        '    applies_to: all\n    detect:\n      analyzer: no_such_analyzer\n'
+        '    rationale: r\n    remediation: r\n    doc_anchor: dql-999\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown analyzer"):
+        dql_lint.load_rules(bad, "unknown")
+
+
+def test_mask_literals_preserves_every_index():
+    """Analyzers slice the original text using offsets found in the mask, so lengths must match."""
+    text = "WHERE object_name = 'a and (b) or c' AND x = 1"
+    masked = dql_lint.mask_literals(text)
+    assert len(masked) == len(text)
+    assert "and (b) or" not in masked, "literal contents must be blanked"
+    assert masked.count("'") == 2, "the quote characters themselves stay in place"
+    assert masked.endswith("AND x = 1"), "text outside the literal is untouched"
+
+
+def test_mask_literals_handles_escaped_quotes():
+    text = "WHERE object_name = 'O''Brien AND x' AND y = 2"
+    masked = dql_lint.mask_literals(text)
+    assert len(masked) == len(text)
+    assert masked.endswith("AND y = 2")
+    assert "Brien" not in masked, "an escaped '' must not be read as closing the literal"
+
+
+def test_where_span_stops_at_the_enable_clause():
+    text = dql_lint.normalize(
+        "SELECT r_object_id FROM my_contract WHERE a = 1 ORDER BY b ENABLE (RETURN_TOP 5)")
+    lo, hi = dql_lint.where_span(dql_lint.mask_literals(text))
+    clause = text[lo:hi]
+    assert "a = 1" in clause
+    assert "order by" not in clause.lower() and "enable" not in clause.lower()
+
+
+# ------------------------------------------------------- shape, set ops, versions, virtual docs
+
+def test_dql_037_row_based_requires_an_acknowledged_shape_change(tmp_path: Path):
+    silent = tmp_path / "a.dql"
+    silent.write_text(
+        "SELECT r_object_id FROM my_contract WHERE ANY keywords = 'a'\n"
+        " ENABLE (ROW_BASED, RETURN_TOP 100, OPTIMIZE_TOP 100)\n", encoding="utf-8")
+    assert "DQL-037" in {f.rule_id for f in dql_lint.lint([silent], RULES)}
+
+    acknowledged = tmp_path / "b.dql"
+    acknowledged.write_text(
+        "-- semantic-delta: returns one row per keywords value; the CSV consumer wants that.\n"
+        "SELECT r_object_id FROM my_contract WHERE ANY keywords = 'a'\n"
+        " ENABLE (ROW_BASED, RETURN_TOP 100, OPTIMIZE_TOP 100)\n", encoding="utf-8")
+    assert "DQL-037" not in {f.rule_id for f in dql_lint.lint([acknowledged], RULES)}, (
+        "the -- semantic-delta: escape hatch must work, or the rule is unusable"
+    )
+
+
+def test_dql_037_is_not_satisfied_by_an_unrelated_comment(tmp_path: Path):
+    """A plain comment is stripped by normalize(), so it must not silence the rule."""
+    src = tmp_path / "c.dql"
+    src.write_text(
+        "-- we know this is row based, it's fine\n"
+        "SELECT r_object_id FROM my_contract WHERE ANY keywords = 'a'\n"
+        " ENABLE (ROW_BASED, RETURN_TOP 100)\n", encoding="utf-8")
+    assert "DQL-037" in {f.rule_id for f in dql_lint.lint([src], RULES)}
+
+
+def test_dql_038_distinguishes_union_from_union_all():
+    both = ("SELECT r_object_id FROM my_contract WHERE a = 1 "
+            "{} SELECT r_object_id FROM my_invoice WHERE b = 2")
+    assert "DQL-038" in fired(both.format("UNION"))
+    assert "DQL-038" not in fired(both.format("UNION ALL"))
+
+
+def test_dql_039_requires_a_version_discriminator():
+    stem = "SELECT r_object_id FROM my_contract WHERE i_chronicle_id = '0900001234'"
+    assert "DQL-039" in fired(stem + BOUNDED)
+    # Either discriminator satisfies it: the current version, or an explicit symbolic label.
+    assert "DQL-039" not in fired(stem + " AND i_latest_flag = TRUE" + BOUNDED)
+    assert "DQL-039" not in fired(stem + " AND ANY r_version_label = '1.3'" + BOUNDED)
+
+
+def test_dql_040_fires_on_virtual_document_traversal():
+    for construct in ("IN DOCUMENT ID('0900001234') DESCEND",
+                      "IN ASSEMBLY ID('0900001234')",
+                      "IN DOCUMENT ID('0900001234') USE ASSEMBLIES"):
+        assert "DQL-040" in fired(
+            f"SELECT r_object_id FROM dm_document WHERE {construct}" + BOUNDED), construct
+    assert "DQL-040" not in fired(STEM + "contract_status = 'ACTIVE'" + BOUNDED)
+
+
+def test_directive_comments_are_the_only_ones_that_survive():
+    """The set of surviving markers is a contract between normalize() and the rules that use it."""
+    assert set(dql_lint.DIRECTIVE_COMMENTS) == {"hint", "semantic-delta"}
+    for directive in dql_lint.DIRECTIVE_COMMENTS:
+        out = dql_lint.normalize(f"-- {directive}: some prose here\nSELECT a FROM b WHERE c = 1")
+        assert f"-- {directive}:" in out, f"{directive} marker must survive"
+        assert "prose" not in out, f"{directive} prose must not survive"
+
+
 def test_dql_006_bounded_query_is_clean():
     bounded = ("SELECT r_object_id FROM my_contract WHERE i_latest_flag = TRUE "
                "ENABLE (RETURN_TOP 50, OPTIMIZE_TOP 50)")
@@ -141,6 +408,37 @@ def test_dql_019_cartesian_product():
 def test_dql_009_hint_requires_justification():
     unjustified = "SELECT r_object_id FROM my_contract WHERE x = 1 ENABLE (FORCE_ORDER)"
     assert "DQL-009" in fired(unjustified)
+
+
+def test_dql_009_accepts_a_justified_hint_in_a_dql_file(tmp_path: Path):
+    """The `-- hint:` escape hatch must actually work.
+
+    normalize() used to strip every comment before matching, so DQL-009's none_of clause could never
+    be satisfied from a .dql file and the rule fired on correctly justified hints — telling authors
+    to do the one thing the catalogue asks for and then reporting them for it.
+    """
+    src = tmp_path / "h.dql"
+    src.write_text(
+        "-- hint: forces the my_contract_s driver; without it the plan degrades 20x.\n"
+        "--       Review by 2027-02-01.\n"
+        "SELECT r_object_id FROM my_contract WHERE contract_status = 'ACTIVE'\n"
+        " ENABLE (FORCE_ORDER, RETURN_TOP 50, OPTIMIZE_TOP 50)\n",
+        encoding="utf-8",
+    )
+    assert "DQL-009" not in {f.rule_id for f in dql_lint.lint([src], RULES)}
+
+
+def test_normalize_keeps_the_hint_marker_but_discards_its_prose():
+    """A reviewer's explanation must not be able to trigger or satisfy another rule."""
+    out = dql_lint.normalize(
+        "-- hint: avoids a SELECT * over dm_sysobject\n"
+        "SELECT r_object_id FROM my_contract WHERE x = 1\n"
+    )
+    assert "-- hint:" in out, "the marker must survive for DQL-009 to see it"
+    assert "dm_sysobject" not in out, "the prose must not reach the matcher"
+    assert "avoids" not in out
+    # A plain comment is still stripped entirely.
+    assert "TODO" not in dql_lint.normalize("-- TODO fix this\nSELECT a FROM b WHERE c = 1")
 
 
 def test_dql_028_is_gated_to_sqlserver():
@@ -213,8 +511,29 @@ def test_before_corpus_produces_blockers():
     assert any(f.severity == "blocker" for f in findings)
     ids = {f.rule_id for f in findings}
     # The corpus is calibrated to exercise these; a rules edit that drops one is a regression.
-    for expected in ("DQL-001", "DQL-002", "DQL-004", "DQL-008", "DQL-010", "DQL-022", "DQL-023"):
+    for expected in ("DQL-001", "DQL-002", "DQL-004", "DQL-008", "DQL-010", "DQL-022", "DQL-023",
+                     # Syntax, semantics and structure added in rules 1.1.0.
+                     "DQL-012", "DQL-015", "DQL-032", "DQL-033", "DQL-034", "DQL-035", "DQL-036"):
         assert expected in ids, f"{expected} no longer fires on the calibration corpus"
+
+
+def test_every_detected_rule_is_exercised_by_the_corpus():
+    """A rule nothing exercises is a rule nobody notices has broken.
+
+    Scoped to dql-scope rules: the java-scope ones are exercised by ContractService.java, and the
+    SQL Server rule is gated off under --rdbms unknown.
+    """
+    import yaml
+    raw = yaml.safe_load((ROOT / "tools" / "rules.yaml").read_text(encoding="utf-8"))
+    detected = {r["id"] for r in raw["rules"]
+                if r.get("scope", "dql") == "dql" and r.get("applies_to", "all") == "all"}
+    fired_ids = {f.rule_id for f in
+                 dql_lint.lint(dql_lint.iter_files([str(ROOT / "samples" / "before")]), RULES)}
+    missing = sorted(detected - fired_ids)
+    assert not missing, (
+        f"no calibration sample exercises {missing} — add one to samples/before/ so a future "
+        f"rules.yaml edit that breaks the rule fails this test"
+    )
 
 
 def test_exclude_skips_the_fixture_corpus():

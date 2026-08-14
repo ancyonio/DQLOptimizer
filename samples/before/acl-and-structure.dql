@@ -1,0 +1,89 @@
+-- Calibration corpus, part 2 — structural and security anti-patterns.
+--
+-- Every statement here is deliberately wrong; tests/test_dql_lint.py asserts which rules fire.
+-- CI excludes this directory (samples/before/**), so these never gate the build.
+-- Optimized counterparts, with their semantic deltas, are in samples/after/acl-and-structure.dql.
+
+-- Calibration sample 06 — "Active contract list" (filter assembled by a query builder)
+-- Observed: correct-looking, but the builder appended contract_status twice after a refactor
+-- Expected rules: DQL-033
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND contract_status = 'ACTIVE'
+   AND contract_value > 100
+   AND contract_value > 5
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Calibration sample 06b — "Same builder, opposite defect"
+-- Observed: returns zero rows in production and nobody could see why
+-- Expected rules: DQL-033
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND contract_status = 'DRAFT'
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Calibration sample 07 — "Contracts under a region's root folders" (hierarchy walk)
+-- Observed: 41 s p95, degraded from 2 s as my_contract_link grew
+-- Expected rules: DQL-034
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE r_object_id IN (
+         SELECT contract_id FROM my_contract_link
+          WHERE root_id IN (SELECT r_object_id FROM my_region_root WHERE region_code = 'EMEA')
+       )
+
+-- Calibration sample 08 — "Quick find box" (one input searched across several fields)
+-- Observed: 17 s p95, full scan of dm_sysobject_s
+-- Expected rules: DQL-015
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE object_name = 'ACME-2026-001'
+    OR subject = 'ACME-2026-001'
+    OR contract_reference = 'ACME-2026-001'
+
+-- Calibration sample 09 — "Contracts that have invoices"
+-- Observed: returns the whole type, or nothing at all, depending on the archive table
+-- Expected rules: DQL-035
+-- The EXISTS never references the outer row, so it is one constant test, not a per-row one.
+
+SELECT c.r_object_id, c.object_name
+  FROM my_contract c
+ WHERE EXISTS (SELECT i.r_object_id FROM my_invoice i WHERE i.invoice_status = 'OPEN')
+   AND c.i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Calibration sample 10 — "Contracts visible to the legal team" (permission report)
+-- Observed: 3 min 20 s, and the numbers disagree with what users actually see
+-- Expected rules: DQL-036
+-- Restates security the _sp view is already applying, then joins group membership transitively.
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE acl_name = 'contract_legal_acl'
+   AND ANY i_all_users_names = 'legal_team'
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Calibration sample 10b — "ACL audit" (queries the ACL tables directly)
+-- Expected rules: DQL-036
+
+SELECT r_object_id, object_name, r_accessor_name
+  FROM dm_acl
+ WHERE owner_name = 'dm_dbo'
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Calibration sample 11 — "Contract list with invoice counts" (dashboard grid)
+-- Observed: 26 s p95 for 50 displayed rows — the count runs once per row
+-- Expected rules: DQL-032, DQL-012
+
+SELECT r_object_id, object_name,
+       (SELECT count(*) FROM my_invoice WHERE contract_id = my_contract.r_object_id) AS invoice_count
+  FROM my_contract
+ WHERE ANY keywords = 'reviewed'
+ ORDER BY keywords
+ ENABLE (RETURN_TOP 50, OPTIMIZE_TOP 50)

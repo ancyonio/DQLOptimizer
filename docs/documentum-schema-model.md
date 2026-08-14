@@ -61,7 +61,7 @@ a join.
 |---|---|---|
 | **Type hierarchy depth** | One `_s` join per level, on every query | Type design (long-term); querying the narrowest type (immediate) |
 | **Repeating attributes** | One `_r` join per attribute referenced, plus row multiplication and `DISTINCT` | Whether the predicate genuinely needs a repeating attribute (DQL-004, DQL-008) |
-| **Security filtering** | ACL evaluation per row for non-superusers | Little, directly — but it makes result-set bounding far more valuable |
+| **Security filtering** | ACL evaluation per row for non-superusers | Little, directly — but it makes result-set bounding far more valuable, and you control whether you *add a second* evaluation on top (DQL-036, and [Where an ACL comes from](#where-an-acl-comes-from)) |
 | **Projection width** | Each projected attribute may add a table to the join set | Everything (DQL-001) |
 
 ---
@@ -75,6 +75,72 @@ completely.
 This is the most common methodological error in Documentum performance work, and it is why
 `dql-benchmark-runner` defaults to a non-superuser identity and logs the identity used on every
 result.
+
+---
+
+## Where an ACL comes from <a id="where-an-acl-comes-from"></a>
+
+The section above says ACLs are evaluated per row. That is only half the model, and the other half is
+the part developers have never seen: **an object's ACL is usually not set on the object.**
+
+Every `dm_sysobject` carries `acl_name` + `acl_domain`, which point at a `dm_acl` object. On save,
+the Content Server resolves that pointer in this order — the first rule that applies wins:
+
+| Order | Source | Set by |
+|---|---|---|
+| 1 | Explicitly assigned ACL | The application called `setACL()` or `IDfSysObject.setACLName()` |
+| 2 | The **primary folder's** default ACL | `dm_folder.acl_name` on the folder the object was first linked into |
+| 3 | The **type's** default ACL | Registered against the type |
+| 4 | The **owner's** default ACL | `dm_user.acl_name` |
+| 5 | The docbase default | `dm_docbase_config` |
+
+Three consequences that decide whether a query is correct, not merely fast:
+
+1. **`acl_name` is a snapshot of resolution, not a rule.** It records what the ACL was when the
+   object was saved. Change a folder's default and existing objects keep the old ACL; re-file an
+   object and its ACL does not follow. So `WHERE acl_name = 'contract_acl'` is a query about
+   *history*, and it quietly means different things for objects created down different paths. This is
+   the reasoning behind DQL-036.
+2. **Two objects in the same folder can hold different ACLs**, if one was created before a default
+   changed or one was assigned explicitly. "Everything in /Legal has the Legal ACL" is an assumption,
+   not a guarantee — and it is not one the type model enforces.
+3. **A "permission" is not a column.** Permissions live in `dm_acl_r` — one row per accessor per ACL,
+   where an accessor is a user *or* a group. Answering "can this user see it" means resolving group
+   membership transitively, which is what `i_all_users_names` materializes.
+
+### Why the physical cost is worse than it reads
+
+```
+dm_sysobject_sp                        ← the view you queried
+     │
+     ├── dm_sysobject_s                acl_name, acl_domain
+     │        ⋈ (acl_name, acl_domain)
+     ├── dm_acl_s                      the ACL object
+     │        ⋈ r_object_id
+     └── dm_acl_r                      N rows: one per accessor per ACL
+              ⋈ r_accessor_name
+          group membership             resolved TRANSITIVELY through nested groups
+```
+
+The join is on `(acl_name, acl_domain)` — a **two-column string pair**, not `r_object_id`. That is the
+only place in the physical model where the hot join key is not the 16-character primary key, and it is
+why ACL-heavy predicates behave unlike anything else you tune.
+
+Deeply nested group structures are the compounding factor: membership resolution is transitive, so a
+group tree ten levels deep multiplies the work at every row, and nothing in the DQL hints at it.
+
+### What to do about it
+
+| Situation | Action |
+|---|---|
+| "Objects this user can see" | **Nothing.** The `_sp`/`_rp` view already applies it. Restating it is DQL-036. |
+| Filtering by business state that *correlates* with an ACL | Filter on the business attribute (`contract_status`), not on `acl_name`. It is indexable, it means what it says, and it survives a folder-default change. |
+| Genuinely administrative — auditing which objects carry an ACL | Legitimate. Bound it hard, run it out of hours, suppress DQL-036 with a reason. |
+| "Is this user in this group" | One bounded query against `dm_group`, cached. Not a join inside a hot query. |
+| Permissions feel like the bottleneck | Confirm it with a plan before believing it — and confirm it as a **non-superuser**, or you will not see the ACL work at all. |
+
+That last row is the trap the section below describes, and ACL predicates are where it bites hardest:
+a superuser session reads `_sv`/`_rv` and skips exactly the work you were trying to measure.
 
 ---
 
@@ -125,6 +191,8 @@ Two consequences the agent must always state:
 | Which attributes are repeating? | `dm_type` / `dmi_dd_attr_info`, or `DESCRIBE` |
 | What indexes exist? | MCP `dctm_indexes`; also `ALL_INDEXES` / `sys.indexes` |
 | Are statistics current? | MCP `dctm_statistics` |
+| Where did this object's ACL come from? | `SELECT acl_name, acl_domain FROM <type> WHERE r_object_id = '...'`, then compare against the primary folder's `acl_name` — if they match, it was almost certainly inherited rather than assigned |
+| Who does an ACL actually grant to? | `SELECT r_accessor_name, r_accessor_permit FROM dm_acl WHERE object_name = '<acl>'` — remembering that an accessor may be a group |
 
 **`EXECUTE get_last_sql` is the one to remember.** Most Documentum developers have never run it, and
 it answers the question their entire performance problem depends on.

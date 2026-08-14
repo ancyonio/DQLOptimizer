@@ -23,6 +23,10 @@ python tools/dql_lint.py --format sarif --changed-only --base origin/main --out 
 # Fail on blockers only (CI gate behaviour)
 python tools/dql_lint.py --fail-on blocker src/
 
+# Structural before/after comparison of a rewrite (no repository needed)
+python tools/dql_metrics.py --before original.dql --after rewritten.dql
+python tools/dql_metrics.py --explain                   # the complexity formula, and why
+
 # Run linter unit tests + the calibration corpus regression
 python -m pytest tests/ -q
 
@@ -43,7 +47,10 @@ uvx --from ./mcp/dctm-dql-mcp dctm-dql-mcp
    rewrite whose result set differs from the original is rejected unless the difference is the
    explicitly approved intent.
 4. **Measure or admit you didn't.** Never state a percentage improvement you have not obtained from
-   `dql_measure` or from a production metric the user supplied.
+   `dql_measure` or from a production metric the user supplied. `tools/dql_metrics.py` output is
+   **structural**, not measured: quote its counts freely, tagged `[HEURISTIC]`, but never present its
+   complexity score as a predicted speed-up. If it reports rules the rewrite *introduced*, the rewrite
+   is rejected.
 5. **Recommend DDL; never execute it.** Index and statistics changes are output as DDL for a DBA.
 6. **One rule ID vocabulary.** Use the IDs in `tools/rules.yaml` / `docs/dql-antipatterns.md`
    everywhere — chat, PR comments, commit messages.
@@ -83,6 +90,6 @@ A PR that changes DQL must include:
 | `.github/prompts/` | `/dql-*` workflow commands |
 | `.github/agents/` | Specialist agents |
 | `docs/` | Rule catalogue, hint reference, schema model, governance |
-| `tools/` | Deterministic linter and rule data |
+| `tools/` | Deterministic linter, structural metrics, and rule data |
 | `mcp/dctm-dql-mcp/` | MCP grounding server |
 | `samples/`, `tests/` | Calibration corpus and regression tests |

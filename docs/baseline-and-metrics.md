@@ -100,6 +100,86 @@ disproportionately expensive.
 
 ---
 
+## Structural before/after metrics
+
+`dql_measure` answers "is it faster", and it needs a repository. `tools/dql_metrics.py` answers a
+different and strictly weaker question — **"is the statement structurally simpler, and what did that
+cost in semantics"** — and needs nothing at all. It is the only form of before/after evidence
+available with no MCP grounding, which makes it the right artefact for Phase 1.
+
+```bash
+python tools/dql_metrics.py --before samples/before/x.dql --after samples/after/x.dql
+python tools/dql_metrics.py --explain        # the formula and the justification for every weight
+```
+
+```
+Metric                                        Before       After
+----------------------------------------------------------------
+Nested subqueries (max depth)                      3           1
+OR predicates                                      5           2
+Correlated subqueries                              1           0
+ANY (repeating-attribute) predicates               2           1
+Non-sargable predicates                            2           0
+Unbounded statements                               1           0
+----------------------------------------------------------------
+Estimated complexity                          8.3/10      2.5/10
+  (raw score / ceiling)                        10/12        3/12
+Potential filtering early                        LOW        HIGH
+Semantic risk                                      -        HIGH
+```
+
+### Every number is a count, and the tag is fixed
+
+Each metric counts a construct present in the statement text. Nothing is measured, inferred from a
+plan, or estimated from data volume, so **no output of this tool may ever be reported as `[MEASURED]`
+or `[PLAN-DERIVED]`.** It is `[HEURISTIC]` by construction — the JSON output hard-codes
+`"evidence_tag": "HEURISTIC"` so a downstream consumer cannot mislabel it either.
+
+### Why the formula is published
+
+A composite score whose formula is not published reads as calibrated when it is not. So:
+
+- The weights and their justifications live in `COMPLEXITY_WEIGHTS` and print with `--explain`. Each
+  weight is argued from what the construct costs in the *generated SQL* — subquery depth is weighted 3
+  because each level is a separately materialized set re-entered through the security views, not
+  because 3 felt right.
+- `COMPLEXITY_CEILING` is the raw score mapping to 10.0, calibrated so the worst statement in
+  `samples/before/` sits near the top of the scale. `tests/test_dql_metrics.py` asserts the corpus
+  maximum stays in the 7.0–10.0 band, so the constant cannot silently drift out of calibration as the
+  corpus grows. A ceiling picked for roundness parks every real statement in the bottom third, which
+  is worse than no score.
+- The JSON output ships the weights and the ceiling, so a consumer can recompute the score and check it.
+
+**It is a comparison aid for one statement against its own rewrite.** It is not a cross-statement cost
+model: a 6.0 in one part of the estate and a 6.0 in another are not comparable, and neither predicts
+duration. Ranking work is still `total cost = mean duration × executions`.
+
+### Semantic risk is derived, not judged
+
+The risk grade is the highest risk among the rules the rewrite **resolved**, read from a table that
+projects the semantic deltas already documented in `docs/dql-antipatterns.md`. Resolving DQL-004 grades
+`HIGH` because the catalogue records that `i_latest_flag` is not a symbolic label; resolving DQL-001
+grades `LOW` because a projection change cannot alter which rows return.
+
+Two things this deliberately does not do:
+
+- **A rewrite that resolves nothing grades `NONE`, which is not the same as "safe".** It means no
+  *derived* risk — the rewrite may still be wrong in a way no rule models.
+- The grade never substitutes for `dql_result_checksum`. It tells you how hard to look, not what you
+  found.
+
+The tool also reports **rules the rewrite introduced**, which is the signal that matters most: an
+"optimization" that adds a finding is a regression, and this is the cheapest place to catch it.
+
+### Reading a metric that moves the wrong way
+
+Not every increase is bad, and the tool does not pretend otherwise. Correlating an `EXISTS` on
+`r_object_id` — the correct fix for DQL-035 — *raises* the correlated-subquery count by one while
+making the statement better. Read the counts as a description of what changed, then decide; the
+complexity score is the summary, not the verdict.
+
+---
+
 ## Programme metrics
 
 Reported monthly to the sponsor; reviewed quarterly by the guild.

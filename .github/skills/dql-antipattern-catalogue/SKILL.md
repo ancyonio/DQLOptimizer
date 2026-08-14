@@ -1,6 +1,6 @@
 ---
 name: dql-antipattern-catalogue
-description: The Documentum DQL anti-pattern rule catalogue (DQL-000 to DQL-032) and how to triage findings against it. Use when reviewing DQL, DFC/DFS Java, or D2 configuration for query performance problems; when a dql_lint finding needs explaining, prioritizing or suppressing; when deciding how serious a query defect is; or whenever a DQL-nnn rule ID appears in a question, a PR comment or CI output.
+description: The Documentum DQL anti-pattern rule catalogue (DQL-000 to DQL-040) and how to triage findings against it. Use when reviewing DQL, DFC/DFS Java, or D2 configuration for query performance problems; when a dql_lint finding needs explaining, prioritizing or suppressing; when deciding how serious a query defect is; or whenever a DQL-nnn rule ID appears in a question, a PR comment or CI output.
 argument-hint: A file, folder or DQL statement to triage
 ---
 
@@ -43,10 +43,10 @@ The machine-readable source is [`tools/rules.yaml`](../../../tools/rules.yaml).
 | `DQL-009` | Hints require justification and an expiry date | minor | linter | dql |
 | `DQL-010` | Close collections in `finally` | blocker | linter | java |
 | `DQL-011` | `DISTINCT` is a symptom, not a fix | minor | linter | dql |
-| `DQL-012` | `ORDER BY` on unindexed or repeating attributes | info | review | — |
+| `DQL-012` | `ORDER BY` on unindexed or repeating attributes | info | linter (partly) | dql |
 | `DQL-013` | Prefer `NOT EXISTS` over `NOT IN` | minor | linter | dql |
 | `DQL-014` | `count(*)` on a broad type | major | linter | dql |
-| `DQL-015` | `OR` across attributes prevents index use | info | review | — |
+| `DQL-015` | `OR` across attributes prevents index use | info | linter | dql |
 | `DQL-016` | Implicit type widening | info | review | — |
 | `DQL-017` | Compare dates with `DATE()` literals | major | linter | dql |
 | `DQL-018` | Always-true predicates | info | review | — |
@@ -63,7 +63,15 @@ The machine-readable source is [`tools/rules.yaml`](../../../tools/rules.yaml).
 | `DQL-029` | `SELECT` with no `WHERE` clause | blocker | linter | dql |
 | `DQL-030` | Deleted and unfiled objects | info | review | — |
 | `DQL-031` | Prefer type scoping over `r_object_type` string comparison | info | linter | dql |
-| `DQL-032` | Subquery in the `SELECT` list | minor | review | — |
+| `DQL-032` | Subquery in the `SELECT` list | minor | linter | dql |
+| `DQL-033` | Duplicated, subsumed and contradictory predicates | major | linter | dql |
+| `DQL-034` | Nested `IN (SELECT ...)` | major | linter | dql |
+| `DQL-035` | Correlate `EXISTS` on `r_object_id` | minor | linter | dql |
+| `DQL-036` | ACL and group-membership predicates | major | linter | dql |
+| `DQL-037` | `ENABLE(ROW_BASED)` changes the result-set shape | major | linter | dql |
+| `DQL-038` | Prefer `UNION ALL` over `UNION` | minor | linter | dql |
+| `DQL-039` | `i_chronicle_id` with no version discriminator | major | linter | dql |
+| `DQL-040` | Virtual-document traversal expands recursively | minor | linter | dql |
 
 ## Severity means a CI behaviour, not a feeling
 

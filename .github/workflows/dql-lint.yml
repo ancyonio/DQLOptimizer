@@ -11,6 +11,7 @@ on:
       - '**/*.properties'
       - 'tools/rules.yaml'
       - 'tools/dql_lint.py'
+      - 'tools/dql_metrics.py'
   push:
     branches: [main]
   workflow_dispatch:

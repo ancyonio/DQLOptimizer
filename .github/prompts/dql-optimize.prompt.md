@@ -76,15 +76,24 @@ Then verify equivalence: compare row count and an ordered `r_object_id` checksum
 original and the rewrite via `dql_measure`. **If they differ, the rewrite is rejected** unless the
 difference is the explicitly stated and confirmed intent.
 
-### 7 — Measure and report
-Call `dql_measure` on both forms, 5 runs, cold and warm reported separately. Then produce exactly
+### 7 — Compare, measure and report
+Run the structural comparison first. It needs no repository, so it always runs:
+```bash
+python tools/dql_metrics.py --before <original> --after <rewrite>
+```
+If it reports **Rules INTRODUCED**, the rewrite added a finding — go back to step 6 rather than
+shipping it. Include the table in your answer. Its figures are counts of constructs in the statement
+text, so they are `[HEURISTIC]`: never present the complexity score as a predicted speed-up.
+
+Then call `dql_measure` on both forms, 5 runs, cold and warm reported separately. Then produce exactly
 the output contract from `.github/copilot-instructions.md`:
 
 1. Verdict
 2. Findings table — Rule ID | Severity | Evidence | Impact
 3. Optimized DQL — runnable, no placeholders
 4. Semantic delta — identical, or precisely what differs
-5. Evidence — `[MEASURED]` / `[PLAN-DERIVED]` / `[HEURISTIC]`, with numbers where measured
+5. Evidence — `[MEASURED]` / `[PLAN-DERIVED]` / `[HEURISTIC]`, with numbers where measured,
+   plus the `dql_metrics` before/after table
 6. DBA actions — DDL, recommendations only
 7. Residual risk — what you did not verify, and why
 

@@ -84,10 +84,26 @@ in use, and a prefix `LIKE` is not equivalent to a substring one.
 
 ## 7. Measure and report
 
-`dql_measure` on both forms. Warm mode discards a warm-up run; cold mode reports the first execution
-but cannot clear caches. If `relative_spread` exceeds 20% the result is **inconclusive** — report it
-as inconclusive and ask for more runs or a quieter environment rather than presenting a noisy median
-as a finding.
+First, always — it needs no repository, so there is no excuse for skipping it:
+
+```bash
+python tools/dql_metrics.py --before <original> --after <rewrite>
+```
+
+This gives the structural before/after table: subquery depth, OR breadth, correlation, sargability,
+complexity, filtering-early, and a semantic-risk grade derived from which rules the rewrite resolved.
+Two lines of it matter most. **Rules INTRODUCED** means the rewrite added a finding — treat that as a
+rejection and go back to step 6. And a `MEDIUM`/`HIGH` semantic risk tells you how hard to look at
+equivalence; it is not a substitute for having looked.
+
+Every figure it prints is a count of something in the statement text, so it is `[HEURISTIC]` — never
+report it as `[MEASURED]`, and never quote the complexity score as a predicted speed-up. It compares a
+statement against its own rewrite; it does not compare two different statements.
+
+Then, where MCP is available: `dql_measure` on both forms. Warm mode discards a warm-up run; cold mode
+reports the first execution but cannot clear caches. If `relative_spread` exceeds 20% the result is
+**inconclusive** — report it as inconclusive and ask for more runs or a quieter environment rather than
+presenting a noisy median as a finding.
 
 Then produce the output contract defined in
 [`.github/copilot-instructions.md`](../../copilot-instructions.md): verdict, findings, optimized

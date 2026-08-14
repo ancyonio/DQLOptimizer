@@ -1,0 +1,49 @@
+-- Calibration corpus, part 3 — joins, counts, hints and type scoping.
+--
+-- These rules had unit tests but no corpus sample, so nothing caught a regression that only shows
+-- up on real statement shapes. tests/test_dql_lint.py::test_every_detected_rule_is_exercised_by_
+-- the_corpus now requires every dql-scope rule to appear here.
+
+-- Calibration sample 12 — "Contracts with their invoices" (missing join predicate)
+-- Observed: never completed; killed by the DBA after 40 minutes
+-- Expected rules: DQL-019
+
+SELECT c.r_object_id, c.object_name, i.invoice_number
+  FROM my_contract c, my_invoice i
+ WHERE c.contract_status = 'ACTIVE'
+
+-- Calibration sample 13 — "Contracts not yet archived"
+-- Observed: 55 s p95, and it silently returns nothing when my_archive has a NULL contract_id
+-- Expected rules: DQL-013
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE r_object_id NOT IN (SELECT contract_id FROM my_archive)
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Calibration sample 14 — "Repository object count" (dashboard tile, refreshed per page load)
+-- Observed: 2 min 10 s, evaluates ACLs for every object in the repository
+-- Expected rules: DQL-014
+
+SELECT count(*) FROM dm_sysobject
+
+-- Calibration sample 15 — "Forced plan with no explanation"
+-- Observed: fast today. Nobody knows why the hint is there or when it stops being correct.
+-- Expected rules: DQL-009
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND i_latest_flag = TRUE
+ ENABLE (FORCE_ORDER, RETURN_TOP 50, OPTIMIZE_TOP 50)
+
+-- Calibration sample 16 — "Contract subtype filter by type name string"
+-- Observed: correct until my_contract gained a subtype, then it silently stopped matching them
+-- Expected rules: DQL-031
+
+SELECT r_object_id, object_name
+  FROM dm_document
+ WHERE r_object_type = 'my_contract'
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)

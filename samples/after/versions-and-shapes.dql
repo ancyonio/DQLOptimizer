@@ -1,0 +1,67 @@
+-- Optimized counterparts to samples/before/versions-and-shapes.dql.
+-- This file must lint clean: tests/test_dql_lint.py asserts samples/after/ produces no findings.
+--
+-- Samples 17 and 17b are two different correct answers to the same finding, which is the point:
+-- DQL-037 does not say "never use ROW_BASED", it says "do not change the result-set shape silently".
+
+-- Sample 17 — Keyword export, shape preserved
+-- Rules fixed: DQL-037
+-- Semantic delta: none, and that is the improvement. The second repeating-attribute predicate moves
+--   into an IN subquery on r_object_id, so the _r cross product disappears without ROW_BASED and
+--   every consumer keeps seeing one row per object.
+-- dql-lint:disable=DQL-008 reason="second ANY is isolated in a subquery; plan confirms no _r cross product"
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE ANY keywords = 'urgent'
+   AND r_object_id IN (
+         SELECT r_object_id FROM my_contract WHERE ANY counterparties = 'ACME Corp'
+       )
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Sample 17b — Keyword export where the row-per-keyword shape IS the requirement
+-- Rules fixed: DQL-037
+-- Semantic delta: stated below rather than removed. ROW_BASED stays because the CSV consumer wants
+--   one line per keyword; what was missing was anybody having said so.
+-- semantic-delta: ROW_BASED returns one row per keywords value rather than one row per object.
+--   The CSV export requires exactly that (one line per keyword) and de-duplicates nothing.
+--   Confirmed with the job owner 2026-08-14. Any new consumer of this query must be told.
+SELECT r_object_id, object_name, keywords
+  FROM my_contract
+ WHERE ANY keywords = 'urgent'
+   AND i_latest_flag = TRUE
+ ENABLE (ROW_BASED, RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Sample 18 — Combined worklist
+-- Rules fixed: DQL-038
+-- Semantic delta: none. The branches select different types, so no row can appear in both and the
+--   de-duplicating sort UNION was paying for could never remove anything. Each branch is now
+--   bounded independently, which UNION also prevented.
+SELECT r_object_id, object_name FROM my_contract WHERE contract_status = 'ACTIVE'
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+ UNION ALL
+SELECT r_object_id, object_name FROM my_invoice WHERE invoice_status = 'OPEN'
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 19 — Deep link handler
+-- Rules fixed: DQL-039
+-- Semantic delta: THIS IS THE FIX. The original matched the whole version tree, which is why the UI
+--   showed one document 40 times. Confirmed the deep link means "the current version of this
+--   document", so i_latest_flag is the discriminator. If a specific version were meant, the correct
+--   predicate is an explicit r_version_label, not the chronicle id alone.
+SELECT r_object_id, object_name, r_version_label
+  FROM my_contract
+ WHERE i_chronicle_id = '0900001234abcdef'
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 10, OPTIMIZE_TOP 10)
+
+-- Sample 20 — Virtual document viewer
+-- Rules fixed: DQL-040 (bounded, then accepted)
+-- Semantic delta: the viewer now loads one level at a time instead of the whole recursive tree, so
+--   a single call returns fewer rows — the UI expands nodes on demand. Traversal itself is the
+--   feature and cannot be optimized away; DROPPING DESCEND is what removes the recursion.
+-- dql-lint:disable=DQL-040 reason="virtual document traversal is the feature; one level only, no DESCEND, bounded to 200"
+SELECT r_object_id, object_name
+  FROM dm_document
+ WHERE IN DOCUMENT ID('0900001234abcdef')
+ ENABLE (RETURN_TOP 200, OPTIMIZE_TOP 200)

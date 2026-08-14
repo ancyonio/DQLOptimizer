@@ -11,13 +11,26 @@
 #     any_of:     list of regexes — at least one must match
 #     all_of:     list of regexes — all must match
 #     none_of:    list of regexes — none may match
+#     analyzer:   name of a structural analyzer in tools/dql_lint.py (ANALYZERS)
 #   rationale     why it is a problem, in terms of the generated SQL
 #   remediation   what to do instead
 #   doc_anchor    anchor in docs/dql-antipatterns.md
 #
 # All regexes are applied case-insensitively to whitespace-normalized text.
+#
+# `analyzer` exists because four anti-patterns are structural, not textual: predicate redundancy,
+# subquery nesting depth, OR-chain breadth and EXISTS correlation cannot be decided by a regex over
+# flattened text. An analyzer masks string literals, locates the WHERE clause and splits on AND/OR
+# at parenthesis depth 0, and reports a note naming the specific structure it found. It composes
+# with the regex clauses: none_of still vetoes, all_of must still match. Available analyzers:
+#
+#   redundant_predicates     duplicated / subsumed / contradictory conjuncts   (DQL-033)
+#   in_subquery_depth        IN (SELECT ...) inside another IN (SELECT ...)     (DQL-034)
+#   or_chain                 an OR group whose branches span >1 attribute       (DQL-015)
+#   exists_correlation       uncorrelated EXISTS, or correlated off-key         (DQL-035)
+#   subquery_in_projection   a subquery in the SELECT list                      (DQL-032)
 
-version: "1.0.0"
+version: "1.2.0"
 
 rules:
 
@@ -192,6 +205,28 @@ rules:
     remediation: "Remove the cause — restructure the repeating-attribute predicate."
     doc_anchor: dql-011
 
+  - id: DQL-012
+    title: "Do not ORDER BY a repeating attribute or over a multiplied result set"
+    severity: info
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        # Sorting directly on a known repeating system attribute. Deliberately NOT "any ANY plus any
+        # ORDER BY": that pairing is common and often unavoidable, its cost is already governed by
+        # DQL-008 and DQL-011, and flagging it would make this rule noise on correct queries.
+        - '\border\s+by\b[^;]*\b(r_version_label|keywords|i_folder_id|authors|r_component_id|users_names|i_all_users_names|groups_names|r_accessor_name)\b'
+    rationale: >
+      Sorting on a repeating attribute sorts the _r-multiplied intermediate set rather than the
+      objects, so the sort is larger than the result set and the ordering is not well defined per
+      object — an object with three keywords has three candidate sort positions.
+    remediation: >
+      Sort on an indexed single-valued attribute, and bound the set with
+      ENABLE (RETURN_TOP n, OPTIMIZE_TOP n). Detection covers repeating system attributes only; an
+      unindexed *custom* single-valued attribute cannot be detected without the schema, so that half
+      of this rule stays a review judgement — check dctm_indexes before assuming a sort is cheap.
+    doc_anchor: dql-012
+
   - id: DQL-013
     title: "Prefer NOT EXISTS over NOT IN with a large subquery"
     severity: minor
@@ -222,6 +257,25 @@ rules:
       repository.
     remediation: "Constrain by type and predicate, maintain a counter, or accept an approximate count."
     doc_anchor: dql-014
+
+  - id: DQL-015
+    title: "An OR spanning different attributes prevents a single index access path"
+    severity: info
+    scope: dql
+    applies_to: all
+    detect:
+      # Structural: an OR group is only interesting when its branches touch different attributes.
+      # `status = 'A' OR status = 'B'` is a fine IN-list candidate and must not be reported.
+      analyzer: or_chain
+    rationale: >
+      Branches on different attributes cannot be served by one index access path. The optimizer must
+      either scan or concatenate one access path per branch and de-duplicate, and when the attributes
+      live on different levels of the type hierarchy each branch drags in its own _s join.
+    remediation: >
+      Check whether the branches are genuinely alternatives. If they are, split them into separate
+      bounded queries and merge in the client, or move the predicate to full text where the intent is
+      "any of these fields mentions X". Branches on the same attribute belong in an IN list.
+    doc_anchor: dql-015
 
   - id: DQL-017
     title: "Compare dates with DATE() literals, not strings"
@@ -302,6 +356,199 @@ rules:
       when the hierarchy changes.
     remediation: "Query the type directly, or use TYPE()/WITH (TYPE = ...) to express the intent."
     doc_anchor: dql-031
+
+  - id: DQL-032
+    title: "Do not put a subquery in the SELECT list"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      analyzer: subquery_in_projection
+    rationale: >
+      A subquery in the projection is evaluated once per returned row, so its cost is multiplied by
+      the result size rather than paid once. Under the security views each evaluation re-enters the
+      _sp view and re-evaluates ACLs.
+    remediation: >
+      Reformulate as a join, or resolve it in a second bounded query and stitch the two result sets
+      in the client.
+    doc_anchor: dql-032
+
+  - id: DQL-033
+    title: "Remove duplicated, subsumed and contradictory predicates"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      analyzer: redundant_predicates
+    rationale: >
+      A duplicated predicate is evaluated twice and distorts the optimizer's selectivity estimate,
+      because it multiplies the two selectivities as though the predicates were independent — which
+      pushes the estimate far below the true row count and produces a nested loop where a hash join
+      belonged. A contradictory pair is worse than slow: it is a correctness defect that returns an
+      empty result set no matter what the data holds, and it usually means a query builder appended a
+      filter twice.
+    remediation: >
+      Delete the duplicate. For two bounds in the same direction keep only the tighter one. For a
+      contradiction, decide which predicate expresses the intent — and check the code that assembled
+      the clause, because a hand-written WHERE rarely contradicts itself.
+    doc_anchor: dql-033
+
+  - id: DQL-034
+    title: "Do not nest IN (SELECT ...) inside another IN (SELECT ...)"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      analyzer: in_subquery_depth
+    rationale: >
+      Each level is a separate result set the server materializes, and every level below the first is
+      re-entered through the security views, so ACL evaluation is paid once per level. Documentum
+      cannot flatten these the way a hand-written SQL optimizer often can, and the plan degrades
+      sharply once the innermost set stops being tiny.
+    remediation: >
+      Flatten to a single level of IN, or resolve the innermost set into an explicit id list if it is
+      small and stable. Where the nesting expresses a genuine hierarchy walk, run it as staged
+      bounded queries instead so each stage is measurable.
+    doc_anchor: dql-034
+
+  - id: DQL-035
+    title: "Correlate EXISTS on r_object_id"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      analyzer: exists_correlation
+    rationale: >
+      An uncorrelated EXISTS does not depend on the outer row, so it is a constant test written as a
+      per-row one — and if it is false the whole statement returns nothing, which is a correctness
+      trap rather than a slow query. An EXISTS correlated on something other than r_object_id joins
+      on a column that is usually unindexed, whereas r_object_id is the primary key of every _s table.
+    remediation: >
+      Add the correlation predicate, on r_object_id where the relationship allows it. If the subquery
+      really is independent of the outer row, evaluate it once and inline the answer.
+    doc_anchor: dql-035
+
+  - id: DQL-036
+    title: "ACL and group-membership predicates cost more than they look like they cost"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        # Querying the ACL tables directly, in the FROM clause or in a subquery.
+        - '\bfrom\b[^;]{0,200}\bdm_acl\b'
+        # The exploded group-membership view: one row per user per group, transitively.
+        - '\bi_all_users_names\b'
+        # ACL-entry level access — dm_acl_r, one row per accessor per ACL.
+        - '\br_accessor_name\b'
+        # An ACL predicate on the object itself.
+        - '\b(acl_name|acl_domain)\s*(?:=|<>|!=|\blike\b|\bin\b)'
+    rationale: >
+      Security is already being applied to your query by the _sp/_rp views, so an explicit ACL
+      predicate is a second, hand-rolled evaluation of it on top. dm_acl_r holds one row per accessor
+      per ACL and i_all_users_names is the transitive closure of group membership, so both explode
+      before they filter. An acl_name predicate also depends on where the ACL came from — an object
+      inherits it from its folder, its type or the owner default, and that inheritance is invisible in
+      the DQL, so the predicate silently means something different for objects created down different
+      paths.
+    remediation: >
+      Prefer letting the security views do the filtering. Where the intent is "objects this user can
+      see", that is already implicit — do not restate it. Where the intent is genuinely
+      administrative (auditing which objects carry an ACL), bound the query hard and run it out of
+      hours. Read docs/documentum-schema-model.md#where-an-acl-comes-from before rewriting, and if the
+      predicate is correct and necessary, suppress with a reason rather than leaving it unexplained.
+    doc_anchor: dql-036
+
+  - id: DQL-037
+    title: "ENABLE(ROW_BASED) changes the result-set shape and must say so"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\benable\s*\([^)]*row_based'
+      # The `-- semantic-delta:` marker survives normalization (see DIRECTIVE_COMMENTS in
+      # tools/dql_lint.py), so this rule can tell an acknowledged shape change from a silent one.
+      none_of:
+        - '--\s*semantic-delta\s*:'
+    rationale: >
+      ROW_BASED switches the server from object-based to row-based evaluation, returning one row per
+      repeating-attribute combination instead of one row per object. That is not a tuning setting, it
+      is a different result set: a caller that counts rows, paginates, or assumes one row per object
+      now gets silently wrong answers. It is frequently added to make DQL-008 or DQL-011 go away,
+      which trades a performance finding for a correctness defect.
+    remediation: >
+      Prefer the DQL-008 remediation — a single predicate, or an IN subquery on r_object_id — which
+      keeps one row per object. If ROW_BASED is genuinely wanted, acknowledge the shape change in a
+      comment above the statement, -- semantic-delta: returns one row per <attr> combination;
+      <caller> de-duplicates on r_object_id, and confirm every consumer handles it.
+    doc_anchor: dql-037
+
+  - id: DQL-038
+    title: "Prefer UNION ALL over UNION unless duplicates must be removed"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bunion\b(?!\s+all\b)'
+    rationale: >
+      UNION de-duplicates, which means a sort or hash aggregate over both branches combined, after
+      both have been fully evaluated. Each branch is also independently type-expanded and
+      independently security-filtered, so the security cost is paid per branch, not once.
+    remediation: >
+      Use UNION ALL where the branches are already disjoint — which they usually are when they select
+      different types or non-overlapping predicates. Where duplicates are genuinely possible, consider
+      whether one branch with an OR or an IN list expresses the same intent (mind DQL-015), and bound
+      each branch.
+    doc_anchor: dql-038
+
+  - id: DQL-039
+    title: "An i_chronicle_id predicate with no version discriminator returns every version"
+    severity: major
+    scope: dql
+    applies_to: all
+    detect:
+      all_of:
+        - '\bi_chronicle_id\s*(?:=|\bin\b)'
+      none_of:
+        - '\bi_latest_flag\b'
+        - '\bany\s+r_version_label\b'
+        - '\br_object_id\s*=\s*'
+    rationale: >
+      i_chronicle_id is stable across every version of an object, which is exactly why it is the wrong
+      thing to filter on alone: the predicate matches the whole version tree, so a document with 40
+      versions contributes 40 rows. The symptom is usually reported as duplicates in the UI rather
+      than as a performance problem, and adding DISTINCT hides it instead of fixing it (DQL-011).
+    remediation: >
+      Add the version discriminator the caller means — i_latest_flag = TRUE for the current version,
+      or an explicit r_version_label predicate for a symbolic one. If every version genuinely is
+      wanted, say so in the statement's comment and order the result deterministically, because
+      version order is not guaranteed by the chronicle predicate alone.
+    doc_anchor: dql-039
+
+  - id: DQL-040
+    title: "Virtual-document traversal expands recursively"
+    severity: minor
+    scope: dql
+    applies_to: all
+    detect:
+      any_of:
+        - '\bin\s+document\b'
+        - '\bin\s+assembly\b'
+        - '\buse\s+assemblies\b'
+    rationale: >
+      IN DOCUMENT and IN ASSEMBLY walk the containment structure through dmr_containment, and with
+      DESCEND the walk is recursive — cost grows with the breadth and depth of the virtual document,
+      not with the size of the result. Each level is also security-filtered, and binding rules mean
+      the set of components resolved can depend on version labels rather than being fixed.
+    remediation: >
+      Legitimate when a virtual document genuinely has to be traversed — this rule asks you to bound
+      it, not to avoid it. Prefer a specific node over the whole tree, avoid DESCEND where one level
+      suffices, and bound the result with ENABLE (RETURN_TOP n). Where the same structure is walked
+      repeatedly, cache the resolved component ids rather than re-traversing per request. If the
+      traversal is required and already bounded, suppress with a reason.
+    doc_anchor: dql-040
 
   # ── Java / DFC client rules ─────────────────────────────────────────────────
 

@@ -1,0 +1,102 @@
+-- Optimized counterparts to samples/before/acl-and-structure.dql.
+-- Each carries its semantic delta. Measurements are placeholders until run against your own
+-- non-production repository — do NOT cite these numbers as results.
+--
+-- This file must lint clean: tests/test_dql_lint.py asserts samples/after/ produces no findings.
+
+-- Sample 06 — Active contracts list
+-- Rules fixed: DQL-033
+-- Semantic delta: none. The duplicate predicate was a no-op on the result set; removing it fixes
+--   the selectivity estimate, which is what was driving the join method. The looser lower bound on
+--   contract_value was subsumed by the tighter one and is simply gone.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND contract_value > 100
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 06b — the contradictory pair
+-- Rules fixed: DQL-033
+-- Semantic delta: THIS IS A BEHAVIOUR CHANGE, and it is the point. The original returned nothing.
+--   Confirmed with the product owner that the screen means "active or draft", so the contradictory
+--   AND becomes an IN list on one attribute — which is also a single index access path (DQL-015).
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status IN ('ACTIVE', 'DRAFT')
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 07 — Contracts under a region's root folders
+-- Rules fixed: DQL-034, DQL-006
+-- Semantic delta: identical result set. The region roots are resolved in a separate cached lookup
+--   (they change a few times a year), so the hierarchy walk collapses from two nested levels to one.
+--   Keeping one level of IN is deliberate — it is the prescribed form for DQL-008.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE r_object_id IN (
+         SELECT contract_id FROM my_contract_link WHERE region_code = 'EMEA'
+       )
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 200, OPTIMIZE_TOP 200)
+
+-- Sample 08 — Quick find box
+-- Rules fixed: DQL-015, DQL-006
+-- Semantic delta: the OR spanned three attributes and could not use one access path. Confirmed the
+--   box is a reference lookup, not a free-text search, so it now matches the reference attribute
+--   only. Had the intent been "any field mentions this", the correct answer was full text, not DQL
+--   — see /dql-to-ftdql.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_reference = 'ACME-2026-001'
+   AND i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 25, OPTIMIZE_TOP 25)
+
+-- Sample 09 — Contracts that have invoices
+-- Rules fixed: DQL-035
+-- Semantic delta: THIS IS A BEHAVIOUR CHANGE. The original EXISTS was uncorrelated, so it tested a
+--   repository-wide condition and applied it to every contract. Correlating on r_object_id — the
+--   primary key of every _s table — expresses what the screen actually meant.
+SELECT c.r_object_id, c.object_name
+  FROM my_contract c
+ WHERE EXISTS (
+         SELECT i.r_object_id FROM my_invoice i
+          WHERE i.contract_id = c.r_object_id AND i.invoice_status = 'OPEN'
+       )
+   AND c.i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 10 — Contracts visible to the legal team
+-- Rules fixed: DQL-036
+-- Semantic delta: the ACL predicate is gone because it was never what the report meant. "Visible to
+--   this user" is applied by the _sp view already, so restating it added a join and, because
+--   acl_name records inherited-at-save-time state, produced numbers that disagreed with what users
+--   saw. The business attribute is what the report was actually asking about.
+--   See docs/documentum-schema-model.md#where-an-acl-comes-from.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND legal_owner_group = 'legal_team'
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Sample 10b — ACL audit
+-- Rules fixed: none — this one is legitimate and stays suppressed with a reason.
+-- Semantic delta: none. An ACL audit genuinely has to read the ACL tables. The right answer is not
+--   a rewrite; it is bounding the query, scheduling it out of hours, and recording WHY the rule is
+--   suppressed so the cost stays visible rather than becoming folklore.
+-- dql-lint:disable=DQL-036 reason="ACL audit report; genuinely administrative, runs nightly, bounded by RETURN_TOP 500"
+SELECT r_object_id, object_name, r_accessor_name
+  FROM dm_acl
+ WHERE owner_name = 'dm_dbo'
+ ENABLE (RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Sample 11 — Contract list with invoice counts
+-- Rules fixed: DQL-032, DQL-012
+-- Semantic delta: identical rows, assembled differently. The per-row count subquery is gone; the
+--   grid fetches the 50 contract ids first, then resolves counts in one bounded second query. The
+--   sort moved off the repeating attribute onto an indexed single-valued one, which also makes the
+--   ordering deterministic — sorting on `keywords` never had a well-defined order per object.
+SELECT r_object_id, object_name, r_modify_date
+  FROM my_contract
+ WHERE ANY keywords = 'reviewed'
+   AND i_latest_flag = TRUE
+ ORDER BY r_modify_date DESC
+ ENABLE (RETURN_TOP 50, OPTIMIZE_TOP 50)

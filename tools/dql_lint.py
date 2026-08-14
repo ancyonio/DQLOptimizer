@@ -39,7 +39,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path, PurePath
-from typing import Iterable
+from typing import Callable, Iterable
 
 try:
     import yaml
@@ -68,8 +68,30 @@ SUPPRESS = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+# Comment directives that survive normalize(). Rules that ask "did the author justify this?" can only
+# answer if the marker reaches the matcher, so these are preserved as a bare marker — the prose is
+# always discarded, so an explanation can never itself satisfy or trigger a rule.
+#   hint:            DQL-009 — a plan hint carries a rationale and an expiry review date
+#   semantic-delta:  DQL-037 — a construct that changes the result-set shape is acknowledged
+DIRECTIVE_COMMENTS = ("hint", "semantic-delta")
+
+_DIRECTIVE_ALT = "|".join(DIRECTIVE_COMMENTS)
+_DIRECTIVE_COMMENT = re.compile(rf"--[ \t]*({_DIRECTIVE_ALT})\s*:[^\n]*", re.IGNORECASE)
+_PLAIN_COMMENT = re.compile(rf"--(?![ \t]*(?:{_DIRECTIVE_ALT})\s*:)[^\n]*", re.IGNORECASE)
+
 
 # --------------------------------------------------------------------------------------- model
+
+
+@dataclass
+class Hit:
+    """An analyzer result. Duck-types the part of re.Match the engine uses, plus a note naming
+    the specific structure found, so one rule id can explain which of its shapes fired."""
+    offset: int
+    note: str = ""
+
+    def start(self) -> int:
+        return self.offset
 
 
 @dataclass
@@ -85,26 +107,39 @@ class Rule:
     any_of: list[re.Pattern] = field(default_factory=list)
     all_of: list[re.Pattern] = field(default_factory=list)
     none_of: list[re.Pattern] = field(default_factory=list)
+    analyzer: Callable[[str], Hit | None] | None = None
+    analyzer_name: str = ""
 
     def matches(self, text: str) -> bool:
         return self.first_match(text) is not None
 
-    def first_match(self, text: str) -> re.Match | None:
-        """Return the match that best anchors this rule, or None if the rule does not fire."""
+    def first_match(self, text: str) -> re.Match | Hit | None:
+        """Return the match that best anchors this rule, or None if the rule does not fire.
+
+        `none_of` vetoes first, then `all_of` and the analyzer must both succeed, then `any_of`
+        needs one hit. An analyzer counts as a detection clause in its own right, so a rule may
+        declare only `analyzer:` and no regexes.
+        """
         if self.none_of and any(p.search(text) for p in self.none_of):
             return None
-        anchor: re.Match | None = None
+        anchor: re.Match | Hit | None = None
         if self.all_of:
             hits = [p.search(text) for p in self.all_of]
             if not all(hits):
                 return None
             anchor = hits[0]
+        if self.analyzer is not None:
+            hit = self.analyzer(text)
+            if hit is None:
+                return None
+            # The analyzer knows *why* the rule fired, so let it own the anchor and the note.
+            anchor = hit
         if self.any_of:
             hits = [m for m in (p.search(text) for p in self.any_of) if m]
             if not hits:
                 return None
             anchor = anchor or hits[0]
-        if not (self.any_of or self.all_of):
+        if not (self.any_of or self.all_of or self.analyzer):
             return None
         return anchor
 
@@ -135,6 +170,345 @@ class Finding:
         return asdict(self)
 
 
+# -------------------------------------------------------------------------- semantic analyzers
+#
+# Four anti-patterns are structural properties of the statement, not textual ones: predicate
+# redundancy, subquery nesting depth, OR-chain breadth and EXISTS correlation. No regex over
+# whitespace-normalized text can decide them, so a rule may declare `detect.analyzer: <name>`
+# and the function registered under that name is consulted instead of, or alongside, its regexes.
+#
+# These analyzers do a deliberately shallow parse: mask string literals, find the WHERE clause,
+# split on AND/OR at parenthesis depth 0. That is enough for the shapes below and it stays
+# predictable. Anything it cannot confidently decide it declines to report — a false negative here
+# costs a missed annotation, a false positive costs the guild's trust in the whole gate.
+
+
+_COMPARISON = r"(?:<=|>=|<>|!=|=|<|>|\blike\b)"
+
+# Predicates the shallow parser must not treat as simple attribute comparisons.
+_OPAQUE_CONJUNCT = re.compile(
+    r"^\s*(?:any\b|not\b|exists\b|folder\s*\(|cabinet\s*\(|search\b|\(|\d)", re.IGNORECASE
+)
+
+_SIMPLE_PREDICATE = re.compile(
+    rf"^\s*([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s*({_COMPARISON})\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+# Keywords that can appear immediately left of a comparison operator and are not attributes.
+_NOT_AN_ATTRIBUTE = {
+    "and", "or", "not", "where", "select", "from", "any", "exists", "in", "is", "null",
+    "true", "false", "enable", "by", "order", "group", "having", "case", "when", "then", "else",
+}
+
+_WHERE_TERMINATOR = re.compile(
+    r"\b(?:order\s+by|group\s+by|having|union|intersect|minus|enable)\b", re.IGNORECASE
+)
+
+
+def mask_literals(text: str) -> str:
+    """Blank out the contents of single-quoted literals, preserving length and every index.
+
+    Structural scanning must not trip over an AND, an OR or a parenthesis inside a value. Index
+    preservation is the point: callers slice the *original* text using offsets found in the mask.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "'":
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            if text[j] == "'":
+                if j + 1 < n and text[j + 1] == "'":   # '' is an escaped quote, not a terminator
+                    out[j] = out[j + 1] = "x"
+                    j += 2
+                    continue
+                break
+            out[j] = "x"
+            j += 1
+        i = j + 1
+    return "".join(out)
+
+
+def _match_paren(masked: str, open_idx: int) -> int:
+    """Index of the ')' closing the '(' at open_idx, or len(masked) if it is unbalanced."""
+    depth = 0
+    for i in range(open_idx, len(masked)):
+        if masked[i] == "(":
+            depth += 1
+        elif masked[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(masked)
+
+
+def _depth0_search(masked: str, pattern: re.Pattern, start: int = 0) -> re.Match | None:
+    """First match of `pattern` at parenthesis depth 0 at or after `start`."""
+    depth = 0
+    for i in range(start, len(masked)):
+        c = masked[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            m = pattern.match(masked, i)
+            if m:
+                return m
+    return None
+
+
+def _split_depth0(masked: str, keyword: str) -> list[tuple[int, int]]:
+    """Spans between occurrences of `keyword` at parenthesis depth 0. Always at least one span."""
+    pat = re.compile(rf"\b{keyword}\b", re.IGNORECASE)
+    spans: list[tuple[int, int]] = []
+    depth, start, i = 0, 0, 0
+    while i < len(masked):
+        c = masked[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            m = pat.match(masked, i)
+            if m:
+                spans.append((start, i))
+                start = i = m.end()
+                continue
+        i += 1
+    spans.append((start, len(masked)))
+    return spans
+
+
+def _paren_bodies(masked: str) -> list[tuple[int, int]]:
+    """Spans of the top-level parenthesised bodies in `masked`, excluding the parentheses."""
+    bodies: list[tuple[int, int]] = []
+    i = 0
+    while i < len(masked):
+        if masked[i] == "(":
+            close = _match_paren(masked, i)
+            bodies.append((i + 1, close))
+            i = close + 1
+        else:
+            i += 1
+    return bodies
+
+
+def where_span(masked: str) -> tuple[int, int] | None:
+    """Span of the outermost WHERE clause body, or None. Ends at ORDER BY / ENABLE / UNION."""
+    w = _depth0_search(masked, re.compile(r"\bwhere\b", re.IGNORECASE))
+    if not w:
+        return None
+    start = w.end()
+    depth = 0
+    for i in range(start, len(masked)):
+        c = masked[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                return (start, i)
+            depth -= 1
+        elif depth == 0 and _WHERE_TERMINATOR.match(masked, i):
+            return (start, i)
+    return (start, len(masked))
+
+
+def _attributes_in(fragment: str) -> set[str]:
+    """Attribute names that appear on the left of a comparison operator in `fragment`."""
+    found = set()
+    for m in re.finditer(rf"([a-z_][a-z0-9_]*)\s*(?:{_COMPARISON}|\bin\b)", fragment, re.IGNORECASE):
+        name = m.group(1).lower()
+        if name not in _NOT_AN_ATTRIBUTE:
+            found.add(name)
+    return found
+
+
+def _scalar(value: str) -> float | None:
+    """Order-comparable form of a literal, or None when it cannot be compared with confidence.
+
+    Only plain numbers and DATE() literals in the documented Documentum format are converted.
+    Everything else — bind parameters, DATE('now'), function calls, strings — returns None, and
+    the caller then declines to claim a contradiction it cannot prove.
+    """
+    v = value.strip()
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", v):
+        return float(v)
+    m = re.fullmatch(r"date\s*\(\s*'([^']*)'\s*(?:,\s*'[^']*'\s*)?\)", v, re.IGNORECASE)
+    if not m:
+        return None
+    d = re.fullmatch(
+        r"\s*(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?\s*", m.group(1)
+    )
+    if not d:
+        return None
+    mo, day, yr = int(d.group(1)), int(d.group(2)), int(d.group(3))
+    hh, mi, ss = (int(d.group(i)) if d.group(i) else 0 for i in (4, 5, 6))
+    # Positional encoding — monotonic because every field is below its multiplier.
+    return yr * 10**10 + mo * 10**8 + day * 10**6 + hh * 10**4 + mi * 10**2 + ss
+
+
+def _like_prefix(value: str) -> str | None:
+    """The literal prefix of a LIKE pattern, or None if it starts with a wildcard."""
+    m = re.fullmatch(r"'(.*)'", value.strip(), re.DOTALL)
+    if not m or m.group(1).startswith(("%", "_")):
+        return None
+    return re.split(r"[%_]", m.group(1))[0]
+
+
+def analyze_redundant_predicates(text: str) -> Hit | None:
+    """DQL-033 — duplicated, subsumed or contradictory predicates in a conjunctive WHERE.
+
+    Only pure AND-chains are examined. A top-level OR makes the clause a disjunction, where none
+    of these inferences hold, so the analyzer declines rather than guesses.
+    """
+    masked = mask_literals(text)
+    span = where_span(masked)
+    if not span:
+        return None
+    lo, hi = span
+    clause = masked[lo:hi]
+    if len(_split_depth0(clause, "or")) > 1:
+        return None
+
+    # (attr) -> [(op, value, absolute offset)]
+    predicates: dict[str, list[tuple[str, str, int]]] = {}
+    for s, e in _split_depth0(clause, "and"):
+        conjunct = clause[s:e]
+        if _OPAQUE_CONJUNCT.match(conjunct):
+            continue
+        m = _SIMPLE_PREDICATE.match(conjunct)
+        if not m:
+            continue
+        attr = m.group(1).lower().split(".")[-1]
+        op = m.group(2).lower()
+        # Slice the value out of the ORIGINAL text: the mask has blanked the literal contents.
+        v_lo = lo + s + m.start(3)
+        value = " ".join(text[v_lo:lo + s + m.end(3)].split())
+        predicates.setdefault(attr, []).append((op, value, lo + s))
+
+    lower_ops, upper_ops = {">", ">="}, {"<", "<="}
+    for attr, preds in predicates.items():
+        if len(preds) < 2:
+            continue
+        for i, (op_a, val_a, _) in enumerate(preds):
+            for op_b, val_b, off_b in preds[i + 1:]:
+                if op_a == op_b and val_a == val_b:
+                    return Hit(off_b, f"{attr} {op_a} {val_a} is stated twice")
+                if op_a == "=" and op_b == "=" and val_a != val_b:
+                    return Hit(off_b, f"{attr} cannot equal both {val_a} and {val_b}; "
+                                      f"the result set is always empty")
+                if op_a in lower_ops and op_b in lower_ops:
+                    return Hit(off_b, f"two lower bounds on {attr}; the looser one is redundant")
+                if op_a in upper_ops and op_b in upper_ops:
+                    return Hit(off_b, f"two upper bounds on {attr}; the looser one is redundant")
+                if op_a in lower_ops and op_b in upper_ops or op_a in upper_ops and op_b in lower_ops:
+                    low = val_a if op_a in lower_ops else val_b
+                    high = val_b if op_a in lower_ops else val_a
+                    lo_s, hi_s = _scalar(low), _scalar(high)
+                    if lo_s is not None and hi_s is not None and lo_s >= hi_s:
+                        return Hit(off_b, f"{attr} range {low}..{high} is empty")
+                if op_a == "like" and op_b == "like":
+                    pa, pb = _like_prefix(val_a), _like_prefix(val_b)
+                    if pa is not None and pb is not None and pa != pb:
+                        if pa.startswith(pb) or pb.startswith(pa):
+                            return Hit(off_b, f"{attr} LIKE {val_a} and {val_b}: "
+                                              f"one pattern subsumes the other")
+                        return Hit(off_b, f"{attr} LIKE {val_a} and {val_b} cannot both hold")
+    return None
+
+
+def analyze_in_subquery_depth(text: str) -> Hit | None:
+    """DQL-034 — an IN (SELECT ...) nested inside another IN (SELECT ...)."""
+    masked = mask_literals(text)
+    pat = re.compile(r"\b(?:not\s+)?in\s*(\()\s*select\b", re.IGNORECASE)
+    spans = [(m.start(1), _match_paren(masked, m.start(1))) for m in pat.finditer(masked)]
+    for outer_lo, outer_hi in spans:
+        for inner_lo, _ in spans:
+            if outer_lo < inner_lo < outer_hi:
+                return Hit(inner_lo, "IN (SELECT ...) nested inside another IN (SELECT ...)")
+    return None
+
+
+def analyze_or_chain(text: str) -> Hit | None:
+    """DQL-015 — an OR group whose branches span more than one attribute."""
+    masked = mask_literals(text)
+    span = where_span(masked)
+    if not span:
+        return None
+    lo, hi = span
+
+    groups: list[tuple[int, list[set[str]]]] = []
+
+    def collect(seg_lo: int, seg_hi: int) -> None:
+        seg = masked[seg_lo:seg_hi]
+        branches = _split_depth0(seg, "or")
+        if len(branches) > 1:
+            groups.append((seg_lo, [_attributes_in(seg[s:e]) for s, e in branches]))
+        for s, e in branches:
+            for b_lo, b_hi in _paren_bodies(seg[s:e]):
+                collect(seg_lo + s + b_lo, seg_lo + s + b_hi)
+
+    collect(lo, hi)
+    for offset, branches in groups:
+        attrs = set().union(*branches) if branches else set()
+        if len(attrs) > 1:
+            return Hit(offset, "OR spans " + ", ".join(sorted(attrs)))
+    return None
+
+
+def analyze_exists_correlation(text: str) -> Hit | None:
+    """DQL-035 — EXISTS with no correlation, or correlated on something other than r_object_id."""
+    masked = mask_literals(text)
+    for m in re.finditer(r"\b(?:not\s+)?exists\s*(\()\s*select\b", masked, re.IGNORECASE):
+        open_idx = m.start(1)
+        body = masked[open_idx + 1:_match_paren(masked, open_idx)]
+        correlations = [
+            (c.group(1).lower(), c.group(2).lower(), c.group(3).lower(), c.group(4).lower())
+            for c in re.finditer(
+                r"([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*=\s*"
+                r"([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)",
+                body, re.IGNORECASE,
+            )
+        ]
+        cross = [c for c in correlations if c[0] != c[2]]
+        if not cross:
+            return Hit(m.start(), "the EXISTS subquery is uncorrelated: it does not reference "
+                                  "the outer query, so it evaluates to one constant answer")
+        if not any("r_object_id" in (c[1], c[3]) for c in cross):
+            joined = ", ".join(f"{a}.{b} = {c}.{d}" for a, b, c, d in cross)
+            return Hit(m.start(), f"correlated on {joined} rather than on r_object_id")
+    return None
+
+
+def analyze_subquery_in_projection(text: str) -> Hit | None:
+    """DQL-032 — a subquery in the SELECT list, which executes once per returned row."""
+    masked = mask_literals(text)
+    sel = _depth0_search(masked, re.compile(r"\bselect\b", re.IGNORECASE))
+    if not sel:
+        return None
+    frm = _depth0_search(masked, re.compile(r"\bfrom\b", re.IGNORECASE), sel.end())
+    if not frm:
+        return None
+    projection = masked[sel.end():frm.start()]
+    inner = re.search(r"\bselect\b", projection, re.IGNORECASE)
+    if not inner:
+        return None
+    return Hit(sel.end() + inner.start(), "subquery in the SELECT list")
+
+
+ANALYZERS: dict[str, Callable[[str], Hit | None]] = {
+    "redundant_predicates": analyze_redundant_predicates,
+    "in_subquery_depth": analyze_in_subquery_depth,
+    "or_chain": analyze_or_chain,
+    "exists_correlation": analyze_exists_correlation,
+    "subquery_in_projection": analyze_subquery_in_projection,
+}
+
+
 # ------------------------------------------------------------------------------------- loading
 
 
@@ -147,6 +521,12 @@ def load_rules(path: Path, rdbms: str) -> list[Rule]:
         if applies != "all" and rdbms not in ("unknown", applies):
             continue
         det = raw.get("detect", {}) or {}
+        analyzer_name = det.get("analyzer", "") or ""
+        if analyzer_name and analyzer_name not in ANALYZERS:
+            raise ValueError(
+                f"{raw['id']}: unknown analyzer {analyzer_name!r}; "
+                f"known analyzers are {', '.join(sorted(ANALYZERS))}"
+            )
         rules.append(
             Rule(
                 id=raw["id"],
@@ -160,6 +540,8 @@ def load_rules(path: Path, rdbms: str) -> list[Rule]:
                 any_of=[re.compile(p, flags) for p in det.get("any_of", [])],
                 all_of=[re.compile(p, flags) for p in det.get("all_of", [])],
                 none_of=[re.compile(p, flags) for p in det.get("none_of", [])],
+                analyzer=ANALYZERS.get(analyzer_name),
+                analyzer_name=analyzer_name,
             )
         )
     return rules
@@ -169,9 +551,18 @@ def load_rules(path: Path, rdbms: str) -> list[Rule]:
 
 
 def normalize(text: str) -> str:
-    """Collapse whitespace and strip DQL comments so regexes see a stable shape."""
+    """Collapse whitespace and strip DQL comments so regexes see a stable shape.
+
+    Directive comments survive (see DIRECTIVE_COMMENTS). A rule can only ask "did the author justify
+    this?" if the marker reaches the matcher — stripping every comment first made DQL-009 fire on
+    correctly justified hints, which is the opposite of its intent.
+
+    Only the marker survives, never the prose. A reviewer's explanation must not be able to satisfy
+    or trigger a rule: "-- hint: avoids a SELECT * over dm_sysobject" should not read as a finding.
+    """
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
-    text = re.sub(r"--[^\n]*", " ", text)
+    text = _DIRECTIVE_COMMENT.sub(lambda m: f" -- {m.group(1).lower()}: ", text)
+    text = _PLAIN_COMMENT.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -362,6 +753,16 @@ def changed_files(base: str) -> list[str] | None:
 # --------------------------------------------------------------------------------------- lint
 
 
+def _with_note(rationale: str, match: re.Match | Hit | None) -> str:
+    """Append an analyzer's note to the rule's rationale.
+
+    The rule explains the class of problem; the note says which instance was found. Keeping it in
+    the rationale rather than a new field leaves the JSON and SARIF schemas unchanged.
+    """
+    note = getattr(match, "note", "") or ""
+    return f"{rationale} Found here: {note}." if note else rationale
+
+
 def lint(paths: list[Path], rules: list[Rule]) -> list[Finding]:
     findings: list[Finding] = []
     for path in paths:
@@ -390,7 +791,7 @@ def lint(paths: list[Path], rules: list[Rule]) -> list[Finding]:
                         path=snip.path,
                         line=line,
                         snippet=snippet,
-                        rationale=rule.rationale,
+                        rationale=_with_note(rule.rationale, m),
                         remediation=rule.remediation,
                         doc_anchor=rule.doc_anchor,
                     )
@@ -401,11 +802,17 @@ def lint(paths: list[Path], rules: list[Rule]) -> list[Finding]:
 
 def lint_text(text: str, rules: list[Rule], label: str = "<stdin>") -> list[Finding]:
     snip = Snippet(label, 1, "dql", normalize(text), text.strip())
-    findings = [
-        Finding(r.id, r.severity, r.title, label, 1, snip.raw[:300], r.rationale, r.remediation, r.doc_anchor)
-        for r in rules
-        if r.scope == "dql" and r.matches(snip.text)
-    ]
+    findings: list[Finding] = []
+    for r in rules:
+        if r.scope != "dql":
+            continue
+        m = r.first_match(snip.text)
+        if m is None:
+            continue
+        findings.append(
+            Finding(r.id, r.severity, r.title, label, 1, snip.raw[:300],
+                    _with_note(r.rationale, m), r.remediation, r.doc_anchor)
+        )
     findings.sort(key=lambda f: (-SEVERITY_ORDER[f.severity], f.rule_id))
     return findings
 
@@ -455,7 +862,14 @@ def render_sarif(findings: list[Finding], rules: list[Rule]) -> str:
             "fullDescription": {"text": r.rationale},
             "help": {"text": f"{r.rationale}\n\nFix: {r.remediation}"},
             "defaultConfiguration": {"level": SARIF_LEVEL[r.severity]},
-            "properties": {"tags": ["documentum", "dql", "performance"], "severity": r.severity},
+            "properties": {
+                "tags": ["documentum", "dql", "performance"]
+                        + (["structural"] if r.analyzer_name else []),
+                "severity": r.severity,
+                # Which mechanism decided this rule, so a reviewer can tell a textual match from a
+                # structural one when judging how much to trust a finding.
+                "detection": r.analyzer_name or "regex",
+            },
         }
         for r in rules if r.id in used
     ]

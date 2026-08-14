@@ -1,0 +1,64 @@
+-- Optimized counterparts to samples/before/joins-and-hints.dql.
+-- Measurements are placeholders until run against your own non-production repository.
+-- This file must lint clean: tests/test_dql_lint.py asserts samples/after/ produces no findings.
+
+-- Sample 12 — Contracts with their invoices
+-- Rules fixed: DQL-019
+-- Semantic delta: THIS IS A BEHAVIOUR CHANGE, and it is the fix. The original had no join predicate,
+--   so it produced a cartesian product — every contract paired with every invoice. The join is on
+--   r_object_id, the primary key of every _s table.
+SELECT c.r_object_id, c.object_name, i.invoice_number
+  FROM my_contract c, my_invoice i
+ WHERE i.contract_id = c.r_object_id
+   AND c.contract_status = 'ACTIVE'
+ ENABLE (RETURN_TOP 200, OPTIMIZE_TOP 200)
+
+-- Sample 13 — Contracts not yet archived
+-- Rules fixed: DQL-013
+-- Semantic delta: NOT a pure rewrite. NOT IN evaluates to UNKNOWN for every outer row once the
+--   subquery yields a single NULL, so the original returned nothing whenever my_archive held a NULL
+--   contract_id. NOT EXISTS does not have that behaviour, which means this fixes a latent bug as
+--   well as the plan. Confirmed the intended answer is "no matching archive row".
+SELECT c.r_object_id, c.object_name
+  FROM my_contract c
+ WHERE NOT EXISTS (
+         SELECT a.r_object_id FROM my_archive a WHERE a.contract_id = c.r_object_id
+       )
+   AND c.i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Sample 14 — Repository object count
+-- Rules fixed: DQL-014, DQL-005
+-- Semantic delta: the tile no longer counts every object in the repository. Agreed with the product
+--   owner that it means "active contracts", which is what it was being read as anyway. Counting a
+--   narrow type with a selective predicate replaces a full ACL evaluation of the whole docbase.
+SELECT count(*) AS active_contracts
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND i_latest_flag = TRUE
+
+-- Sample 15 — Forced plan, now justified
+-- Rules fixed: DQL-009
+-- Semantic delta: none. The hint is unchanged; what changed is that it now carries the reason it
+--   exists and a date on which somebody has to re-check it. That is the whole requirement — DQL-009
+--   is not an instruction to remove hints, it is an instruction to make them explainable.
+--   See docs/dql-hints.md for the policy.
+-- hint: forces the my_contract_s driver table. Without it the optimizer starts from dm_sysobject_s
+--       and the plan degrades roughly 20x on the 420K-row estate. Re-measure and review by
+--       2027-02-01, or sooner if my_contract exceeds 1M rows.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE contract_status = 'ACTIVE'
+   AND i_latest_flag = TRUE
+ ENABLE (FORCE_ORDER, RETURN_TOP 50, OPTIMIZE_TOP 50)
+
+-- Sample 16 — Contract subtype filter
+-- Rules fixed: DQL-031, DQL-005
+-- Semantic delta: this WIDENS the result set, deliberately. Querying the type directly includes its
+--   subtypes, which the r_object_type string comparison silently excluded — that was the bug the
+--   screen was reported for. If exactly one type were meant, the correct form is
+--   WITH (TYPE = 'my_contract'), not a string comparison.
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE i_latest_flag = TRUE
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)

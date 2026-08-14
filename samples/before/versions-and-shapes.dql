@@ -1,0 +1,44 @@
+-- Calibration corpus, part 4 — result-set shape, set operations, version scope, virtual documents.
+--
+-- These four defects share a family resemblance: none of them looks like a performance problem, and
+-- three of them change which rows come back. They are the ones that reach production because the
+-- query "works".
+
+-- Calibration sample 17 — "Keyword export" (ROW_BASED added to silence a DQL-008 finding)
+-- Observed: the export row count tripled after a release and nobody could account for it
+-- Expected rules: DQL-037
+-- ROW_BASED was added to make the multiple-ANY finding go away. It traded a performance finding
+-- for a correctness one: every consumer now sees one row per repeating-attribute combination.
+
+SELECT r_object_id, object_name
+  FROM my_contract
+ WHERE ANY keywords = 'urgent'
+   AND ANY counterparties = 'ACME Corp'
+ ENABLE (ROW_BASED, RETURN_TOP 500, OPTIMIZE_TOP 500)
+
+-- Calibration sample 18 — "Combined contract and invoice worklist"
+-- Observed: 19 s p95; the two branches are already disjoint, so the de-duplication is pure waste
+-- Expected rules: DQL-038
+
+SELECT r_object_id, object_name FROM my_contract WHERE contract_status = 'ACTIVE'
+ UNION
+SELECT r_object_id, object_name FROM my_invoice WHERE invoice_status = 'OPEN'
+
+-- Calibration sample 19 — "Open the document by chronicle id" (deep link handler)
+-- Observed: reported as "the UI shows the same document 40 times", not as a slow query
+-- Expected rules: DQL-039
+-- i_chronicle_id is stable across every version, so with no version discriminator this matches
+-- the entire version tree.
+
+SELECT r_object_id, object_name, r_version_label
+  FROM my_contract
+ WHERE i_chronicle_id = '0900001234abcdef'
+ ENABLE (RETURN_TOP 100, OPTIMIZE_TOP 100)
+
+-- Calibration sample 20 — "Everything in this binder" (virtual document viewer)
+-- Observed: 1 min 40 s on deep binders; cost tracks binder depth, not result size
+-- Expected rules: DQL-040
+
+SELECT r_object_id, object_name
+  FROM dm_document
+ WHERE IN DOCUMENT ID('0900001234abcdef') DESCEND USE ASSEMBLIES
